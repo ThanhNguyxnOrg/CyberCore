@@ -1,0 +1,18 @@
+name: recon_basic
+version: "0.1.0"
+description: Basic network port scan followed by ProjectDiscovery httpx probing.
+inputs:
+  target: "example.com"
+  top_ports: 100
+steps:
+  - id: port_scan
+    tool: nmap
+    arguments:
+      target: "{{ inputs.target }}"
+      top_ports: "{{ inputs.top_ports }}"
+  - id: web_probe
+    tool: pd_httpx
+    when: on_success
+    arguments:
+      target: "{{ inputs.target }}"
+      follow_redirects: false

@@ -27,6 +27,8 @@ from cybercore.evidence.store import EvidenceStore, OutputStore, export_sarif
 from cybercore.policy.engine import ApprovalStore, PermissionEngine, canonical_args_sha256
 from cybercore.runtime.docker import DockerSandboxBackend, SandboxConfig
 from cybercore.runtime.local import ExecutionBackend, LocalProcessBackend
+from cybercore.workflows.engine import WorkflowRegistry, WorkflowRunner
+from cybercore.workflows.models import WorkflowDefinition, WorkflowRunResult
 
 
 class CyberCoreService:
@@ -66,6 +68,7 @@ class CyberCoreService:
             register_default_adapters(self.registry)
         else:
             self.registry = registry
+        self.workflows = WorkflowRegistry()
 
     def health_check(self) -> dict[str, Any]:
         return {
@@ -409,3 +412,21 @@ class CyberCoreService:
 
     def decide_approval(self, approval_id: str, *, approve: bool) -> ApprovalRequest | None:
         return self.approvals.decide(approval_id, approve=approve)
+
+    def list_workflows(self) -> list[dict[str, Any]]:
+        return self.workflows.list_workflows()
+
+    def get_workflow(self, name: str) -> WorkflowDefinition | None:
+        return self.workflows.get(name)
+
+    def run_workflow(
+        self,
+        name: str,
+        *,
+        inputs: dict[str, Any] | None = None,
+        allow_scope: bool = False,
+    ) -> WorkflowRunResult | None:
+        wf = self.workflows.get(name)
+        if wf is None:
+            return None
+        return WorkflowRunner(self).run(wf, inputs=inputs, allow_scope=allow_scope)

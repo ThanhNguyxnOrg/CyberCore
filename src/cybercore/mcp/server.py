@@ -11,7 +11,7 @@ from cybercore.domain.models import ApprovalStatus
 
 
 def create_mcp_server(service: CyberCoreService | None = None) -> FastMCP:
-    """Create a FastMCP server bound to a CyberCoreService instance (10 tools total)."""
+    """Create a FastMCP server bound to a CyberCoreService instance (12 tools total)."""
     svc = service or CyberCoreService()
     mcp = FastMCP("CyberCore")
 
@@ -94,5 +94,21 @@ def create_mcp_server(service: CyberCoreService | None = None) -> FastMCP:
                 }
         tickets = [t.model_dump(mode="json") for t in svc.list_approvals(status=parsed_status)]
         return {"ok": True, "approvals": tickets}
+
+    @mcp.tool
+    def list_workflows() -> list[dict[str, Any]]:
+        """List available declarative YAML workflows."""
+        return svc.list_workflows()
+
+    @mcp.tool
+    def run_workflow(
+        name: str,
+        inputs: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run a declarative YAML workflow through CyberCore's policy and evidence pipeline."""
+        result = svc.run_workflow(name, inputs=inputs)
+        if result is None:
+            return {"ok": False, "error": f"Workflow '{name}' not found."}
+        return result.model_dump(mode="json")
 
     return mcp

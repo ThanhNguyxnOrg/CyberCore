@@ -1,0 +1,12 @@
+name: web_quick_check
+version: "0.1.0"
+description: Read-only HTTP/HTTPS probe inspecting status and missing security headers.
+inputs:
+  target: "https://example.com"
+  method: "HEAD"
+steps:
+  - id: probe
+    tool: http_probe
+    arguments:
+      target: "{{ inputs.target }}"
+      method: "{{ inputs.method }}"

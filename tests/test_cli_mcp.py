@@ -91,7 +91,7 @@ def test_fastmcp_exposes_focused_tool_surface(tmp_path: Path) -> None:
     mcp = create_mcp_server(svc)
     tools = asyncio.run(mcp.list_tools())
     tool_names = {t.name for t in tools}
-    assert len(tool_names) == 10
+    assert len(tool_names) == 12
     assert "approve_action" not in tool_names
     assert {
         "health_check",
@@ -101,4 +101,6 @@ def test_fastmcp_exposes_focused_tool_surface(tmp_path: Path) -> None:
         "run_tool",
         "export_sarif",
         "list_approvals",
+        "list_workflows",
+        "run_workflow",
     }.issubset(tool_names)
