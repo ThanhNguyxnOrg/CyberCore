@@ -19,3 +19,10 @@ updates:
     commit-message:
       prefix: chore
       include: scope
+  - package-ecosystem: pip
+    directories:
+      - "/"
+      - "/src/cybercore/mcp"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
