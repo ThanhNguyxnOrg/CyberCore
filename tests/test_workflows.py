@@ -45,6 +45,24 @@ def test_workflow_rejects_duplicate_step_ids() -> None:
         )
 
 
+def test_workflow_rejects_unknown_fields_fail_closed() -> None:
+    with pytest.raises(ValidationError):
+        WorkflowDefinition.model_validate(
+            {
+                "name": "bad_top",
+                "unknown_key": True,
+                "steps": [{"id": "s1", "tool": "http_probe"}],
+            }
+        )
+    with pytest.raises(ValidationError):
+        WorkflowDefinition.model_validate(
+            {
+                "name": "bad_step",
+                "steps": [{"id": "s1", "tool": "http_probe", "whn": "on_failure"}],
+            }
+        )
+
+
 def test_render_value_preserves_types_and_prevents_eval() -> None:
     ctx = {
         "inputs": {"ports": [80, 443], "host": "example.com"},

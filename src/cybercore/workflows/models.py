@@ -6,7 +6,7 @@ import re
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 
@@ -22,6 +22,8 @@ class StepStatus(StrEnum):
 
 class WorkflowStep(BaseModel):
     """Single tool invocation inside a declarative YAML workflow."""
+
+    model_config = ConfigDict(extra="forbid")
 
     id: str
     tool: str
@@ -41,6 +43,8 @@ class WorkflowStep(BaseModel):
 
 class WorkflowDefinition(BaseModel):
     """Top-level schema for a CyberCore YAML workflow."""
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str
     version: str = "0.1.0"
