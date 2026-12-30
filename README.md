@@ -1,0 +1,71 @@
+# CyberCore
+
+Open-source, self-hosted, model-agnostic cybersecurity execution and governance core for CLI and MCP agents.
+
+CyberCore separates **reasoning** (Claude, Codex, OpenCode, or any MCP client) from **execution** (local process or future sandbox backends) behind a small, auditable core:
+
+- **Shared Core Service:** Both the `cybercore` CLI (Typer) and the FastMCP server call the same `CyberCoreService`.
+- **Focused MCP Surface (11 tools):** Avoids dumping 100+ raw tool schemas into LLM context windows.
+- **Runtime Policy & Scope Engine:** Enforces host/wildcard/CIDR allowlists, deny rules, risk tiers, shell-metacharacter rejection, and persisted approval tickets.
+- **Evidence Provenance & Output Paging:** Stores raw stdout/stderr with SHA-256 digests on disk, returns bounded summaries, supports paged reads, and exports SARIF 2.1.0.
+- **Cross-Platform First:** Built and tested on Windows and Linux/Kali (`shell=False`, UTF-8 decoding, process-tree timeout cleanup).
+
+## Quickstart
+
+Requires Python `>=3.12` and [`uv`](https://docs.astral.sh/uv/).
+
+```bash
+uv sync --dev
+uv run cybercore doctor
+uv run cybercore tools
+```
+
+Run the built-in read-only HTTP probe (no external binaries required):
+
+```bash
+uv run cybercore run http_probe --target https://example.com --allow-scope
+uv run cybercore evidence list
+uv run cybercore evidence sarif -o findings.sarif
+```
+
+## MCP Server
+
+Start the stdio MCP server:
+
+```bash
+uv run cybercore mcp serve
+```
+
+Generate client configuration for Claude, Codex, or OpenCode:
+
+```bash
+uv run cybercore mcp setup claude
+uv run cybercore mcp setup codex
+uv run cybercore mcp setup opencode
+```
+
+Add `--output <path>` to safely merge into an existing JSON config file (creates a `.bak` backup first).
+
+HTTP/SSE transport refuses non-loopback binds (`0.0.0.0`) by default and runs on `127.0.0.1` only.
+
+## Included Adapters (Core v0.1)
+
+| Tool | Risk Tier | Binary | Notes |
+| :--- | :--- | :--- | :--- |
+| `http_probe` | `read_only` | built-in | Pure-Python HTTP/HTTPS header & security-header probe |
+| `nmap` | `active_recon` | `nmap` | Safe argv (`-oX -`), XML parsing into structured port findings |
+| `pd_httpx` | `active_recon` | `httpx` | Verifies ProjectDiscovery binary identity (rejects Python's `httpx` CLI) |
+
+## Development
+
+```bash
+uv run ruff check src tests
+uv run ruff format --check src tests
+uv run mypy src/cybercore
+uv run bandit -r src/cybercore -ll
+uv run pytest
+```
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE).

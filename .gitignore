@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local runtime state & evidence
+.cybercore/
+
+# Research & local drafts (never commit to Core repo)
+docs/research/
+*.local.md
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
