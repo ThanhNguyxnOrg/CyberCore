@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import platform
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -224,6 +225,31 @@ class CyberCoreService:
             "arguments": params.model_dump(mode="json"),
             "timeout_seconds": timeout,
         }
+        if name == "trivy" and getattr(params, "scan_type", None) == "fs":
+            raw_target = str(getattr(params, "target", ""))
+            resolved_target = Path(raw_target).resolve()
+            allowed_roots = (
+                [Path(p).resolve() for p in active_policy.allowed_paths]
+                if active_policy.allowed_paths
+                else [Path.cwd().resolve()]
+            )
+            in_allowed_root = any(
+                resolved_target == root or resolved_target.is_relative_to(root)
+                for root in allowed_roots
+            )
+            if not active_policy.allow_all and not in_allowed_root:
+                return ToolRunResponse(
+                    ok=False,
+                    tool=name,
+                    error=ToolError(
+                        code=ErrorCode.SCOPE_DENIED,
+                        message=(
+                            f"Filesystem path '{raw_target}' is outside authorized allowed_paths."
+                        ),
+                        remediation="Configure CYBERCORE_ALLOWED_PATHS or scan within cwd.",
+                    ),
+                )
+
         # External redirect following cannot be re-checked against ScopePolicy per hop.
         if (
             not active_policy.allow_all

@@ -48,13 +48,16 @@ Add `--output <path>` to safely merge into an existing JSON config file (creates
 
 HTTP/SSE transport refuses non-loopback binds (`0.0.0.0`) by default and runs on `127.0.0.1` only.
 
-## Included Adapters (Core v0.1)
+## Included Adapters
 
 | Tool | Risk Tier | Binary | Notes |
 | :--- | :--- | :--- | :--- |
 | `http_probe` | `read_only` | built-in | Pure-Python HTTP/HTTPS header & security-header probe |
 | `nmap` | `active_recon` | `nmap` | Safe argv (`-oX -`), XML parsing into structured port findings |
 | `pd_httpx` | `active_recon` | `httpx` | Verifies ProjectDiscovery binary identity (rejects Python's `httpx` CLI) |
+| `subfinder` | `read_only` | `subfinder` | Passive subdomain discovery (JSONL, explicit source controls) |
+| `nuclei` | `intrusive` | `nuclei` | Single-use approval bound to target/templates/config; JSONL + SARIF |
+| `trivy` | `read_only` | `trivy` | Filesystem/image scan (JSON); `fs` scans restricted to `allowed_paths` |
 
 ## Workflows
 

@@ -1,0 +1,255 @@
+import json
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from cybercore.adapters.nuclei import NucleiAdapter, NucleiInput
+from cybercore.adapters.subfinder import SubfinderAdapter, SubfinderInput
+from cybercore.adapters.trivy import TrivyAdapter, TrivyInput
+from cybercore.core.config import CyberCoreSettings
+from cybercore.core.registry import ToolRegistry
+from cybercore.core.service import CyberCoreService
+from cybercore.domain.models import ErrorCode, ExecutionResult, ProbeResult, RiskLevel, ScopePolicy
+from cybercore.evidence.store import export_sarif
+from cybercore.workflows.engine import WorkflowRegistry
+from cybercore.workflows.models import StepStatus
+
+
+class _FakeBackend:
+    def __init__(self, stdout: str, stderr: str = "", exit_code: int = 0) -> None:
+        self._stdout = stdout
+        self._stderr = stderr
+        self._exit_code = exit_code
+
+    def execute(
+        self,
+        command: list[str],
+        *,
+        timeout_seconds: int = 120,
+        cwd: Path | None = None,
+    ) -> ExecutionResult:
+        return ExecutionResult(
+            exit_code=self._exit_code,
+            stdout=self._stdout,
+            stderr=self._stderr,
+            duration_ms=5,
+            command=command,
+        )
+
+
+def test_subfinder_validation_and_jsonl_parsing() -> None:
+    with pytest.raises(ValidationError):
+        SubfinderInput(target="https://example.com")
+    with pytest.raises(ValidationError):
+        SubfinderInput(target="*.example.com")
+    with pytest.raises(ValidationError):
+        SubfinderInput(target="example.com", sources=["bad;source"])
+
+    adapter = SubfinderAdapter()
+    params = SubfinderInput(target="example.com", sources=["crtsh"])
+    cmd = adapter.build_command(params, binary_path="subfinder")
+    assert "-sources" in cmd and "crtsh" in cmd
+    assert "-oJ" in cmd
+
+    jsonl = (
+        '{"host":"api.example.com","source":"crtsh"}\n'
+        '{"host":"api.example.com","source":"virustotal"}\n'
+        '{"host":"dev.example.com","source":"crtsh"}\n'
+    )
+    parsed = adapter.parse_output(
+        ExecutionResult(exit_code=0, stdout=jsonl, stderr="", duration_ms=10),
+        params,
+    )
+    assert parsed.data["count"] == 2
+    assert parsed.data["first_host"] == "api.example.com"
+    assert len(parsed.findings) == 2
+    assert any("third-party" in note for note in parsed.limitations)
+
+
+def test_nuclei_validation_sarif_and_config_bound_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert NucleiAdapter.manifest.risk_level == RiskLevel.INTRUSIVE
+    with pytest.raises(ValidationError):
+        NucleiInput(target="https://example.com", templates=["../evil.yaml"])
+    with pytest.raises(ValidationError):
+        NucleiInput(target="https://example.com", tags=["bad tag!"])
+
+    adapter = NucleiAdapter()
+    params = NucleiInput(
+        target="https://example.com",
+        templates=["http/misconfiguration/"],
+        tags=["headers"],
+        severity=["high", "critical"],
+        rate_limit=10,
+    )
+    cmd = adapter.build_command(params, binary_path="nuclei")
+    assert "-no-interactsh" in cmd
+    assert "-jsonl" in cmd
+    assert "-rate-limit" in cmd and "10" in cmd
+
+    jsonl = json.dumps(
+        {
+            "template-id": "missing-hsts",
+            "info": {"name": "Missing HSTS", "severity": "high", "description": "No HSTS"},
+            "matched-at": "https://example.com",
+            "type": "http",
+        }
+    )
+    parsed = adapter.parse_output(
+        ExecutionResult(exit_code=0, stdout=jsonl, stderr="", duration_ms=15),
+        params,
+    )
+    assert parsed.findings[0].severity.value == "high"
+    assert parsed.findings[0].rule_id == "nuclei.missing-hsts"
+
+    monkeypatch.setattr(
+        adapter,
+        "probe",
+        lambda backend: ProbeResult(tool="nuclei", available=True, binary_path="nuclei"),
+    )
+    reg = ToolRegistry()
+    reg.register(adapter)
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(
+            state_dir=tmp_path / "state",
+            allow_all_targets=True,
+            allow_private_ips=True,
+        ),
+        registry=reg,
+        backend=_FakeBackend(jsonl),
+    )
+
+    first = svc.run_tool("nuclei", params.model_dump())
+    assert not first.ok
+    assert first.approval_id is not None
+    assert svc.decide_approval(first.approval_id, approve=True) is not None
+
+    # Altered template set or rate_limit must NOT reuse the approved ticket.
+    tampered = svc.run_tool(
+        "nuclei",
+        {**params.model_dump(), "rate_limit": 100},
+        approval_id=first.approval_id,
+    )
+    assert not tampered.ok
+    assert tampered.error is not None
+    assert tampered.error.code == ErrorCode.APPROVAL_REQUIRED
+
+    # Exact config succeeds once and exports SARIF.
+    ok_run = svc.run_tool("nuclei", params.model_dump(), approval_id=first.approval_id)
+    assert ok_run.ok
+    sarif = export_sarif(svc.list_evidence())
+    assert sarif["runs"][0]["results"][0]["ruleId"] == "nuclei.missing-hsts"
+
+    # Replay after consumption fails.
+    replay = svc.run_tool("nuclei", params.model_dump(), approval_id=first.approval_id)
+    assert not replay.ok
+    assert replay.error is not None
+    assert replay.error.code == ErrorCode.APPROVAL_REQUIRED
+
+
+def test_trivy_parsing_and_allowed_paths_enforcement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ValidationError):
+        TrivyInput(target="-flag")
+
+    adapter = TrivyAdapter()
+    monkeypatch.setattr(
+        adapter,
+        "probe",
+        lambda backend: ProbeResult(tool="trivy", available=True, binary_path="trivy"),
+    )
+    sample_json = json.dumps(
+        {
+            "Results": [
+                {
+                    "Target": "requirements.txt",
+                    "Vulnerabilities": [
+                        {
+                            "VulnerabilityID": "CVE-2026-0001",
+                            "PkgName": "demo",
+                            "Severity": "CRITICAL",
+                            "Title": "Critical flaw",
+                        }
+                    ],
+                    "Misconfigurations": [
+                        {
+                            "ID": "DS002",
+                            "Severity": "HIGH",
+                            "Title": "Root user",
+                            "Status": "FAIL",
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    allowed_dir = tmp_path / "repo"
+    allowed_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    reg = ToolRegistry()
+    reg.register(adapter)
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(state_dir=tmp_path / "state"),
+        registry=reg,
+        backend=_FakeBackend(sample_json),
+        policy=ScopePolicy(allowed_paths=[str(allowed_dir)]),
+    )
+
+    denied = svc.run_tool("trivy", {"target": str(outside_dir), "scan_type": "fs"})
+    assert not denied.ok
+    assert denied.error is not None
+    assert denied.error.code == ErrorCode.SCOPE_DENIED
+
+    allowed = svc.run_tool("trivy", {"target": str(allowed_dir), "scan_type": "fs"})
+    assert allowed.ok
+    assert len(allowed.findings) == 2
+    assert allowed.findings[0].severity.value == "critical"
+    assert allowed.findings[1].rule_id == "trivy.misconfig.DS002"
+
+
+def test_subdomain_enum_workflow_rechecks_scope_before_pd_httpx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wf_reg = WorkflowRegistry()
+    assert wf_reg.get("subdomain_enum") is not None
+    assert wf_reg.get("local_code_audit") is not None
+
+    subfinder = SubfinderAdapter()
+    monkeypatch.setattr(
+        subfinder,
+        "probe",
+        lambda backend: ProbeResult(tool="subfinder", available=True, binary_path="subfinder"),
+    )
+    from cybercore.adapters.pd_httpx import ProjectDiscoveryHttpxAdapter
+
+    httpx_adapter = ProjectDiscoveryHttpxAdapter()
+    monkeypatch.setattr(
+        httpx_adapter,
+        "probe",
+        lambda backend: ProbeResult(tool="pd_httpx", available=True, binary_path="httpx"),
+    )
+
+    reg = ToolRegistry()
+    reg.register(subfinder)
+    reg.register(httpx_adapter)
+
+    # Subfinder returns an out-of-scope host; pd_httpx MUST be blocked by ScopePolicy.
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(state_dir=tmp_path / "state"),
+        registry=reg,
+        backend=_FakeBackend('{"host":"evil.other.org","source":"crtsh"}\n'),
+        policy=ScopePolicy(allowed_hosts=["example.com"], allow_private_ips=True),
+    )
+    res = svc.run_workflow("subdomain_enum", inputs={"target": "example.com"})
+    assert res is not None
+    assert not res.ok
+    by_id = {s.step_id: s for s in res.steps}
+    assert by_id["discover"].status == StepStatus.OK
+    assert by_id["probe_discovered"].status == StepStatus.BLOCKED
+    assert by_id["probe_discovered"].error_code == ErrorCode.SCOPE_DENIED.value
