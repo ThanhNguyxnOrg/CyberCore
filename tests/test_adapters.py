@@ -124,3 +124,30 @@ def test_pd_httpx_rejects_python_httpx_and_parses_jsonl(monkeypatch: object) -> 
     )
     assert parsed.data["count"] == 1
     assert parsed.findings[0].rule_id == "pd_httpx.endpoint"
+
+
+def test_http_probe_blocks_cross_host_redirect() -> None:
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        adapter = HttpProbeAdapter()
+        params = HttpProbeInput(target=f"http://127.0.0.1:{port}/", follow_redirects=True)
+        raw = adapter.execute_in_process(params)
+        parsed = adapter.parse_output(raw, params)
+        assert raw.exit_code == 0
+        assert parsed.data["status_code"] == 302
+        assert parsed.data["final_url"] == f"http://127.0.0.1:{port}/"
+    finally:
+        server.shutdown()
+        server.server_close()

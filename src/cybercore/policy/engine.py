@@ -43,7 +43,9 @@ def extract_host(target: str) -> str | None:
         if port_part.isdigit():
             raw = host_part
     raw = raw.split("/", 1)[0].lower().rstrip(".")
-    return raw if raw and _HOST_LIKE_RE.match(raw) else None
+    if not raw or raw.startswith("-") or not _HOST_LIKE_RE.match(raw):
+        return None
+    return raw
 
 
 def _is_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:

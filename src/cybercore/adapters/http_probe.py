@@ -53,6 +53,36 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow only bounded same-host http(s) redirects so ScopePolicy cannot be bypassed."""
+
+    def __init__(self, allowed_host: str, max_redirects: int = 5) -> None:
+        super().__init__()
+        self._allowed_host = allowed_host.lower().rstrip(".")
+        self._max_redirects = max_redirects
+        self._count = 0
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        parsed = urlparse(newurl)
+        if parsed.scheme not in {"http", "https"}:
+            return None
+        target_host = (parsed.hostname or "").lower().rstrip(".")
+        if target_host != self._allowed_host:
+            return None
+        self._count += 1
+        if self._count > self._max_redirects:
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class HttpProbeAdapter(ToolAdapter):
     """Read-only HTTP/HTTPS probe using Python stdlib so Core works out of the box."""
 
@@ -90,7 +120,9 @@ class HttpProbeAdapter(ToolAdapter):
             ctx.verify_mode = ssl.CERT_NONE
 
         handlers: list[Any] = [urllib.request.HTTPSHandler(context=ctx)]
-        if not cfg.follow_redirects:
+        if cfg.follow_redirects and parsed.hostname:
+            handlers.append(_SafeRedirectHandler(parsed.hostname))
+        else:
             handlers.append(_NoRedirectHandler())
         opener = urllib.request.build_opener(*handlers)
         req = urllib.request.Request(  # noqa: S310

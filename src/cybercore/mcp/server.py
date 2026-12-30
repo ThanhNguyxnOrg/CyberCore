@@ -11,7 +11,7 @@ from cybercore.domain.models import ApprovalStatus
 
 
 def create_mcp_server(service: CyberCoreService | None = None) -> FastMCP:
-    """Create a FastMCP server bound to a CyberCoreService instance (11 tools total)."""
+    """Create a FastMCP server bound to a CyberCoreService instance (10 tools total)."""
     svc = service or CyberCoreService()
     mcp = FastMCP("CyberCore")
 
@@ -81,17 +81,18 @@ def create_mcp_server(service: CyberCoreService | None = None) -> FastMCP:
         return svc.export_sarif(tool=tool)
 
     @mcp.tool
-    def list_approvals(status: str | None = None) -> list[dict[str, Any]]:
-        """List approval tickets (optionally filtered by pending/approved/denied)."""
-        parsed_status = ApprovalStatus(status) if status else None
-        return [t.model_dump(mode="json") for t in svc.list_approvals(status=parsed_status)]
-
-    @mcp.tool
-    def approve_action(approval_id: str, approve: bool = True) -> dict[str, Any]:
-        """Approve or deny a pending risk-gated action ticket."""
-        ticket = svc.decide_approval(approval_id, approve=approve)
-        if ticket is None:
-            return {"ok": False, "error": f"Approval ticket '{approval_id}' not found."}
-        return {"ok": True, "approval": ticket.model_dump(mode="json")}
+    def list_approvals(status: str | None = None) -> dict[str, Any]:
+        """List approval tickets (read-only). Humans decide tickets via CLI."""
+        parsed_status: ApprovalStatus | None = None
+        if status is not None:
+            try:
+                parsed_status = ApprovalStatus(status)
+            except ValueError:
+                return {
+                    "ok": False,
+                    "error": f"Invalid status '{status}'. Expected pending, approved, or denied.",
+                }
+        tickets = [t.model_dump(mode="json") for t in svc.list_approvals(status=parsed_status)]
+        return {"ok": True, "approvals": tickets}
 
     return mcp

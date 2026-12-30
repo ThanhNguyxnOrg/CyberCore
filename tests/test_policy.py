@@ -21,6 +21,8 @@ def test_extract_host_variants() -> None:
     assert extract_host("127.0.0.1:8080") == "127.0.0.1"
     assert extract_host("[::1]:8080") == "::1"
     assert extract_host("api.example.org.") == "api.example.org"
+    assert extract_host("-list") is None
+    assert extract_host("--config=/etc/passwd") is None
     assert extract_host("") is None
 
 

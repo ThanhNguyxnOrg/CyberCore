@@ -143,7 +143,18 @@ class CyberCoreService:
 
         command: list[str] = []
         if adapter.manifest.binary is not None:
-            command = adapter.build_command(params, binary_path=probe.binary_path)
+            try:
+                command = adapter.build_command(params, binary_path=probe.binary_path)
+            except ValueError as exc:
+                return ToolRunResponse(
+                    ok=False,
+                    tool=name,
+                    error=ToolError(
+                        code=ErrorCode.INVALID_INPUT,
+                        message=str(exc),
+                        remediation="Call describe_tool to check valid parameter constraints.",
+                    ),
+                )
 
         decision = engine.evaluate(
             adapter.manifest,

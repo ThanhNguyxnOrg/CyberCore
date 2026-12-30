@@ -206,7 +206,16 @@ def approvals_list(
 ) -> None:
     """List approval tickets."""
     svc = _make_service(state_dir)
-    parsed = ApprovalStatus(status) if status else None
+    parsed: ApprovalStatus | None = None
+    if status is not None:
+        try:
+            parsed = ApprovalStatus(status)
+        except ValueError as exc:
+            typer.echo(
+                f"Invalid status '{status}'. Expected pending, approved, or denied.",
+                err=True,
+            )
+            raise typer.Exit(code=1) from exc
     _emit_json([t.model_dump(mode="json") for t in svc.list_approvals(status=parsed)])
 
 
