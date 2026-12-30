@@ -82,16 +82,22 @@ def test_nuclei_validation_sarif_and_config_bound_approval(
     with pytest.raises(ValidationError):
         NucleiInput(target="https://example.com", tags=["bad tag!"])
 
+    tpl_dir = tmp_path / "templates"
+    tpl_dir.mkdir()
+    (tpl_dir / "missing-hsts.yaml").write_text("id: missing-hsts\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
     adapter = NucleiAdapter()
     params = NucleiInput(
         target="https://example.com",
-        templates=["http/misconfiguration/"],
+        templates=["templates/missing-hsts.yaml"],
         tags=["headers"],
         severity=["high", "critical"],
         rate_limit=10,
     )
     cmd = adapter.build_command(params, binary_path="nuclei")
     assert "-no-interactsh" in cmd
+    assert "-disable-update-check" in cmd
     assert "-jsonl" in cmd
     assert "-rate-limit" in cmd and "10" in cmd
 
@@ -142,6 +148,15 @@ def test_nuclei_validation_sarif_and_config_bound_approval(
     assert tampered.error is not None
     assert tampered.error.code == ErrorCode.APPROVAL_REQUIRED
 
+    # Missing template path fails closed before approval/execution.
+    missing_tpl = svc.run_tool(
+        "nuclei",
+        {"target": "https://example.com", "templates": ["does-not-exist.yaml"]},
+    )
+    assert not missing_tpl.ok
+    assert missing_tpl.error is not None
+    assert missing_tpl.error.code == ErrorCode.INVALID_INPUT
+
     # Exact config succeeds once and exports SARIF.
     ok_run = svc.run_tool("nuclei", params.model_dump(), approval_id=first.approval_id)
     assert ok_run.ok
@@ -190,6 +205,15 @@ def test_nuclei_approval_invalidated_when_template_file_changes(
     assert not tampered.ok
     assert tampered.error is not None
     assert tampered.error.code == ErrorCode.APPROVAL_REQUIRED
+
+    # Missing template path fails closed before approval/execution.
+    missing_tpl = svc.run_tool(
+        "nuclei",
+        {"target": "https://example.com", "templates": ["does-not-exist.yaml"]},
+    )
+    assert not missing_tpl.ok
+    assert missing_tpl.error is not None
+    assert missing_tpl.error.code == ErrorCode.INVALID_INPUT
 
 
 def test_trivy_parsing_and_allowed_paths_enforcement(
@@ -283,6 +307,11 @@ def test_trivy_parsing_and_allowed_paths_enforcement(
     assert secret_finding.rule_id == "trivy.secret.aws-access-key-id"
     assert secret_finding.evidence.get("match_redacted") is True
     assert "AKIAIOSFODNN7EXAMPLE" not in json.dumps(secret_finding.model_dump(mode="json"))
+    # Raw persisted stdout in OutputStore MUST also be redacted.
+    assert allowed.stdout_ref is not None
+    persisted = svc.read_output(allowed.stdout_ref)["content"]
+    assert "AKIAIOSFODNN7EXAMPLE" not in persisted
+    assert "[REDACTED]" in persisted
 
 
 def test_subdomain_enum_workflow_rechecks_scope_before_pd_httpx(

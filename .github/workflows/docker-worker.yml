@@ -53,3 +53,6 @@ jobs:
           docker run $FLAGS "$IMAGE" subfinder -version 2>&1 | grep -iE "projectdiscovery|current version"
           docker run $FLAGS "$IMAGE" nuclei -version 2>&1 | grep -iE "projectdiscovery|nuclei engine version|current version"
           docker run $FLAGS "$IMAGE" trivy --version
+          mkdir -p /tmp/tpl
+          printf "id: smoke-test\ninfo:\n  name: Smoke\n  author: cybercore\n  severity: info\n" > /tmp/tpl/smoke.yaml
+          docker run $FLAGS -v /tmp/tpl:/tpl:ro "$IMAGE" nuclei -validate -t /tpl/smoke.yaml -disable-update-check

@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from cybercore import __version__
 from cybercore.adapters import register_default_adapters
+from cybercore.adapters.trivy import redact_trivy_secrets
 from cybercore.core.config import CyberCoreSettings
 from cybercore.core.registry import ToolRegistry
 from cybercore.domain.models import (
@@ -44,23 +45,28 @@ def _extract_image_registry_host(image_ref: str) -> str:
     return "index.docker.io"
 
 
-def _hash_local_nuclei_templates(templates: list[str] | None) -> dict[str, str]:
-    """Compute SHA-256 digests for local Nuclei template files/directories when present."""
-    digests: dict[str, str] = {}
+def _hash_local_nuclei_templates(templates: list[str]) -> dict[str, str]:
+    """Require and SHA-256 hash every declared local Nuclei template file/directory."""
     if not templates:
-        return digests
+        raise ValueError("Nuclei requires at least one explicit local template path.")
+    digests: dict[str, str] = {}
     for tpl in templates:
-        path = Path(tpl)
+        path = Path(tpl).resolve()
         if not path.exists():
-            continue
+            raise ValueError(f"Nuclei template path does not exist: '{tpl}'.")
         if path.is_file():
             digests[tpl] = hashlib.sha256(path.read_bytes()).hexdigest()
         elif path.is_dir():
+            files = sorted(p for p in path.rglob("*") if p.is_file())
+            if not files:
+                raise ValueError(f"Nuclei template directory is empty: '{tpl}'.")
             h = hashlib.sha256()
-            for child in sorted(p for p in path.rglob("*") if p.is_file()):
+            for child in files:
                 h.update(child.relative_to(path).as_posix().encode("utf-8"))
                 h.update(child.read_bytes())
             digests[tpl] = h.hexdigest()
+        else:
+            raise ValueError(f"Nuclei template path is not a regular file or directory: '{tpl}'.")
     return digests
 
 
@@ -258,9 +264,19 @@ class CyberCoreService:
             "timeout_seconds": timeout,
         }
         if name == "nuclei":
-            template_digests = _hash_local_nuclei_templates(getattr(params, "templates", None))
-            if template_digests:
-                canonical_args["template_digests"] = template_digests
+            try:
+                template_digests = _hash_local_nuclei_templates(getattr(params, "templates", []))
+            except ValueError as exc:
+                return ToolRunResponse(
+                    ok=False,
+                    tool=name,
+                    error=ToolError(
+                        code=ErrorCode.INVALID_INPUT,
+                        message=str(exc),
+                        remediation="Provide existing local template file/directory paths.",
+                    ),
+                )
+            canonical_args["template_digests"] = template_digests
         if name == "trivy" and getattr(params, "scan_type", None) == "fs":
             raw_target = str(getattr(params, "target", ""))
             resolved_target = Path(raw_target).resolve()
@@ -382,7 +398,10 @@ class CyberCoreService:
         else:
             exec_result = self.backend.execute(command, timeout_seconds=timeout)
 
-        stdout_meta = self.outputs.put(exec_result.stdout, suffix="out.txt")
+        persisted_stdout = (
+            redact_trivy_secrets(exec_result.stdout) if name == "trivy" else exec_result.stdout
+        )
+        stdout_meta = self.outputs.put(persisted_stdout, suffix="out.txt")
         stderr_meta = (
             self.outputs.put(exec_result.stderr, suffix="err.txt") if exec_result.stderr else None
         )

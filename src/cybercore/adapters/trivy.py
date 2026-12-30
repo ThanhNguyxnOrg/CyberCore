@@ -29,6 +29,30 @@ _SEVERITY_MAP: dict[str, Severity] = {
 }
 
 
+def redact_trivy_secrets(raw_stdout: str) -> str:
+    """Redact plaintext ``Secrets[].Match`` values before persisting stdout to OutputStore."""
+    stripped = raw_stdout.strip()
+    if not stripped or "Secrets" not in stripped:
+        return raw_stdout
+    try:
+        report = json.loads(stripped)
+    except json.JSONDecodeError:
+        return "[REDACTED: non-JSON Trivy output contained potential secret field]"
+    if not isinstance(report, dict):
+        return raw_stdout
+    results = report.get("Results")
+    if isinstance(results, list):
+        for res_item in results:
+            if not isinstance(res_item, dict):
+                continue
+            secrets = res_item.get("Secrets")
+            if isinstance(secrets, list):
+                for secret in secrets:
+                    if isinstance(secret, dict) and "Match" in secret:
+                        secret["Match"] = "[REDACTED]"
+    return json.dumps(report)
+
+
 def _default_scanners() -> list[Literal["vuln", "misconfig", "secret"]]:
     return ["vuln", "misconfig"]
 

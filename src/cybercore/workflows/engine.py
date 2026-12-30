@@ -185,6 +185,23 @@ class WorkflowRunner:
                         )
                     )
                     continue
+                if len(raw_items) > step.max_items:
+                    failed += 1
+                    if not step.continue_on_error:
+                        has_failure = True
+                    results.append(
+                        StepResult(
+                            step_id=step.id,
+                            tool=step.tool,
+                            status=StepStatus.FAILED,
+                            error_code=ErrorCode.INVALID_INPUT.value,
+                            error_message=(
+                                f"for_each produced {len(raw_items)} item(s), "
+                                f"exceeding max_items={step.max_items}."
+                            ),
+                        )
+                    )
+                    continue
                 for idx, item in enumerate(raw_items):
                     item_ctx = {**context, "item": item}
                     item_step_id = f"{step.id}[{idx}]"

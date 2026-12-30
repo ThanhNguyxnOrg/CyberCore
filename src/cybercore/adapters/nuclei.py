@@ -34,9 +34,9 @@ class NucleiInput(BaseModel):
     """Input schema for approval-gated ProjectDiscovery Nuclei scans."""
 
     target: str = Field(description="Target URL or hostname within authorized scope.")
-    templates: list[str] | None = Field(
-        default=None,
-        description="Optional explicit template IDs or safe relative template paths.",
+    templates: list[str] = Field(
+        min_length=1,
+        description="Required explicit relative local template file or directory paths.",
     )
     tags: list[str] | None = Field(
         default=None,
@@ -54,9 +54,9 @@ class NucleiInput(BaseModel):
 
     @field_validator("templates")
     @classmethod
-    def _validate_templates(cls, value: list[str] | None) -> list[str] | None:
-        if value is None:
-            return None
+    def _validate_templates(cls, value: list[str]) -> list[str]:
+        if not value:
+            raise ValueError("Nuclei requires at least one explicit template path.")
         cleaned: list[str] = []
         for tpl in value:
             item = tpl.strip()
@@ -147,6 +147,7 @@ class NucleiAdapter(ToolAdapter):
             cfg.target,
             "-jsonl",
             "-silent",
+            "-disable-update-check",
             "-rate-limit",
             str(cfg.rate_limit),
         ]
