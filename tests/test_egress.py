@@ -29,6 +29,29 @@ def test_build_egress_allowlist_blocks_private_and_mapped_ipv6() -> None:
         )
 
 
+def test_build_egress_allowlist_enforces_scope_policy() -> None:
+    policy = ScopePolicy(
+        allowed_hosts=["in-scope.example", "*.ok.example"],
+        allowed_cidrs=["93.184.216.0/24"],
+        denied_hosts=["blocked.ok.example"],
+        allow_private_ips=False,
+    )
+    with pytest.raises(ValueError, match="denied by ScopePolicy"):
+        build_egress_allowlist(
+            "https://other.example/",
+            policy,
+            resolved_ips_override=[ipaddress.IPv4Address("93.184.216.34")],
+        )
+    with pytest.raises(ValueError, match="denied by ScopePolicy"):
+        build_egress_allowlist(
+            "https://blocked.ok.example/",
+            policy,
+            resolved_ips_override=[ipaddress.IPv4Address("93.184.216.34")],
+        )
+    allowed_cidr = build_egress_allowlist("93.184.216.34", policy)
+    assert allowed_cidr.resolve_pinned("93.184.216.34") == "93.184.216.34"
+
+
 def test_egress_allowlist_pins_ip_without_second_dns_lookup() -> None:
     strict = ScopePolicy(allow_all=True, allow_private_ips=False)
     allowlist = build_egress_allowlist(

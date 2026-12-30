@@ -12,8 +12,9 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
-from cybercore.domain.models import ScopePolicy
+from cybercore.domain.models import RiskLevel, ScopePolicy, ToolManifest
 from cybercore.policy.engine import (
+    PermissionEngine,
     _is_ip,
     _is_non_public_ip,
     extract_host,
@@ -68,12 +69,31 @@ def build_egress_allowlist(
 ) -> EgressAllowlist:
     """Resolve and validate ``target`` once against ``policy`` into a pinned allowlist.
 
-    Raises ``ValueError`` if the target cannot be parsed, fails to resolve, or resolves
-    to any non-public IP when ``policy.allow_private_ips`` is ``False``.
+    Enforces the authoritative ``PermissionEngine`` scope decision (``allowed_hosts``,
+    ``allowed_cidrs``, ``denied_hosts``, ``allow_all``, and ``allow_private_ips``) before
+    pinning. Raises ``ValueError`` if the target is denied, cannot be parsed, fails to
+    resolve, or resolves to any non-public IP when ``policy.allow_private_ips`` is ``False``.
     """
     host = extract_host(target)
     if host is None:
         raise ValueError(f"Cannot build egress allowlist for invalid host target: {target!r}")
+
+    # Enforce authoritative allow/deny rules before DNS pinning (avoid live DNS when overridden).
+    scope_policy = (
+        policy.model_copy(update={"allow_private_ips": True})
+        if resolved_ips_override is not None
+        else policy
+    )
+    probe_manifest = ToolManifest(
+        name="_egress_allowlist",
+        category="policy",
+        summary="Internal egress allowlist check",
+        risk_level=RiskLevel.READ_ONLY,
+        requires_target=True,
+    )
+    decision = PermissionEngine(scope_policy).evaluate(probe_manifest, target=target)
+    if not decision.allowed:
+        raise ValueError(f"Target '{target}' denied by ScopePolicy: {decision.reason}")
 
     literal = _is_ip(host)
     if literal is not None:

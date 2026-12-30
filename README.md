@@ -70,7 +70,10 @@ Hardened defaults enforced by `SandboxConfig`:
 - `--cap-drop ALL` and `--security-opt no-new-privileges:true`
 - CPU, memory, and PID limits (`--cpus`, `--memory`, `--pids-limit`)
 - Refuses any mount referencing `docker.sock`, `docker.pipe`, or `/var/run/docker`
-- Defaults to `--network none`; optional `internal_proxy` mode pairs an `--internal` Docker network with `EgressProxyServer`, which connects **only** to pre-validated pinned IPs (eliminating DNS TOCTOU/rebinding)
+- Defaults to `--network none` (no network access inside the worker)
+- Optional `internal_proxy` mode attaches an `--internal` Docker network (`ensure_internal_network()` verifies `Internal=true`) and forwards `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` to an operator-managed or `EgressProxyServer` pinned-IP proxy (automatic sidecar lifecycle spawning is deferred to a follow-up slice)
+- Host in-process adapters (like `http_probe`) are **refused** under `CYBERCORE_BACKEND=docker` rather than silently executing on the host
+- External adapters use container-side binary names (never host paths) when running in Docker; `Dockerfile.worker` ships `nmap` and `ca-certificates` as non-root `65532:65532`
 
 ## Development
 

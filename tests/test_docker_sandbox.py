@@ -6,7 +6,13 @@ from pydantic import ValidationError
 
 from cybercore.core.config import CyberCoreSettings
 from cybercore.core.service import CyberCoreService
-from cybercore.runtime.docker import DockerSandboxBackend, SandboxConfig, build_docker_run_args
+from cybercore.domain.models import ErrorCode
+from cybercore.runtime.docker import (
+    DockerSandboxBackend,
+    SandboxConfig,
+    build_docker_run_args,
+    ensure_internal_network,
+)
 from cybercore.runtime.local import LocalProcessBackend
 
 
@@ -90,3 +96,59 @@ def test_service_defaults_to_local_and_opts_into_docker(tmp_path: Path) -> None:
     )
     assert isinstance(docker_svc.backend, DockerSandboxBackend)
     assert docker_svc.health_check()["backend"] == "docker"
+
+
+def test_ensure_internal_network_rejects_non_internal_existing_network(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_non_internal(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(cmd, 0, b"false\n", b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_non_internal)
+    assert ensure_internal_network("bridge-like") is False
+
+    def fake_internal(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(cmd, 0, b"true\n", b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_internal)
+    assert ensure_internal_network("cybercore-int") is True
+
+
+def test_docker_backend_refuses_host_in_process_http_probe(tmp_path: Path) -> None:
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(
+            state_dir=tmp_path / "docker",
+            backend="docker",
+            allow_all_targets=True,
+        )
+    )
+    resp = svc.run_tool("http_probe", {"target": "https://example.com"})
+    assert not resp.ok
+    assert resp.error is not None
+    assert resp.error.code == ErrorCode.RISK_DENIED
+    assert "host" in resp.error.message.lower()
+
+
+def test_docker_backend_uses_container_binary_name_not_host_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        captured.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, b"<nmaprun></nmaprun>", b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(
+            state_dir=tmp_path / "docker",
+            backend="docker",
+            allow_all_targets=True,
+            allow_private_ips=True,
+        )
+    )
+    resp = svc.run_tool("nmap", {"target": "127.0.0.1", "ports": "80"})
+    assert resp.ok
+    assert len(captured) == 1
+    assert "nmap" in captured[0]
+    assert not any(tok.lower().endswith("nmap.exe") for tok in captured[0])

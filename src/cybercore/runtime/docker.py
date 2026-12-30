@@ -122,19 +122,17 @@ def build_docker_run_args(
 
 
 def ensure_internal_network(name: str, *, docker_binary: str = "docker") -> bool:
-    """Create a Docker ``--internal`` network (no direct internet routing) if absent."""
+    """Ensure a Docker network exists AND is truly ``Internal=true`` (no direct egress)."""
     inspect = subprocess.run(  # noqa: S603
-        [docker_binary, "network", "inspect", name],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        [docker_binary, "network", "inspect", name, "--format", "{{.Internal}}"],
+        capture_output=True,
         check=False,
     )
     if inspect.returncode == 0:
-        return True
+        return inspect.stdout.decode("utf-8", errors="replace").strip().lower() == "true"
     create = subprocess.run(  # noqa: S603
         [docker_binary, "network", "create", "--internal", name],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        capture_output=True,
         check=False,
     )
     return create.returncode == 0

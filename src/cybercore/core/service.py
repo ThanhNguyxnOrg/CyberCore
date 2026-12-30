@@ -142,28 +142,55 @@ class CyberCoreService:
         )
         engine = PermissionEngine(active_policy, self.approvals)
 
-        # Build argv before execution so unsafe argument checks cover all generated tokens.
-        probe = adapter.probe(self.backend)
-        if not probe.available:
-            code = (
-                ErrorCode.BINARY_MISMATCH
-                if probe.reason and "not ProjectDiscovery" in probe.reason
-                else ErrorCode.BINARY_MISSING
-            )
+        # Fail closed: never silently run host in-process adapters when Docker isolation is active.
+        is_docker = isinstance(self.backend, DockerSandboxBackend)
+        if is_docker and adapter.manifest.binary is None:
             return ToolRunResponse(
                 ok=False,
                 tool=name,
                 error=ToolError(
-                    code=code,
-                    message=probe.reason or f"Tool '{name}' is not available.",
-                    remediation=probe.remediation,
+                    code=ErrorCode.RISK_DENIED,
+                    message=(
+                        f"In-process adapter '{name}' executes on the host and cannot run "
+                        "under DockerSandboxBackend without breaking container isolation."
+                    ),
+                    remediation="Switch to CYBERCORE_BACKEND=local or use a containerized adapter.",
                 ),
             )
+
+        # Under Docker, resolve external binaries by container-side name (never Windows host path).
+        if is_docker:
+            command_binary: str | None = adapter.manifest.binary
+            probe = ProbeResult(
+                tool=name,
+                available=True,
+                binary_path=command_binary,
+                version=adapter.manifest.version,
+                reason="Containerized adapter (executed inside DockerSandboxBackend).",
+            )
+        else:
+            probe = adapter.probe(self.backend)
+            if not probe.available:
+                code = (
+                    ErrorCode.BINARY_MISMATCH
+                    if probe.reason and "not ProjectDiscovery" in probe.reason
+                    else ErrorCode.BINARY_MISSING
+                )
+                return ToolRunResponse(
+                    ok=False,
+                    tool=name,
+                    error=ToolError(
+                        code=code,
+                        message=probe.reason or f"Tool '{name}' is not available.",
+                        remediation=probe.remediation,
+                    ),
+                )
+            command_binary = probe.binary_path
 
         command: list[str] = []
         if adapter.manifest.binary is not None:
             try:
-                command = adapter.build_command(params, binary_path=probe.binary_path)
+                command = adapter.build_command(params, binary_path=command_binary)
             except ValueError as exc:
                 return ToolRunResponse(
                     ok=False,
