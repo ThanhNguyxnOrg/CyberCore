@@ -16,6 +16,7 @@ from cybercore.domain.models import ApprovalStatus
 from cybercore.evidence.store import write_sarif
 from cybercore.mcp.server import create_mcp_server
 from cybercore.mcp.setup import ClientName, build_client_config, write_client_config
+from cybercore.workflows.engine import WorkflowRunner, load_workflow_yaml
 
 app = typer.Typer(
     name="cybercore",
@@ -25,9 +26,11 @@ app = typer.Typer(
 mcp_app = typer.Typer(help="Run or configure the CyberCore FastMCP server.")
 evidence_app = typer.Typer(help="Inspect stored evidence and export SARIF 2.1.0.")
 approval_app = typer.Typer(help="Review and decide pending risk-gated action tickets.")
+workflow_app = typer.Typer(help="List, inspect, and execute declarative YAML workflows.")
 app.add_typer(mcp_app, name="mcp")
 app.add_typer(evidence_app, name="evidence")
 app.add_typer(approval_app, name="approvals")
+app.add_typer(workflow_app, name="workflows")
 
 console = Console()
 
@@ -278,3 +281,81 @@ def mcp_setup(
         return
     result = write_client_config(client, output, dry_run=dry_run)
     _emit_json(result)
+
+
+@workflow_app.command("list")
+def workflows_list(
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """List available declarative YAML workflows."""
+    svc = _make_service()
+    items = svc.list_workflows()
+    if json_output:
+        _emit_json(items)
+        return
+    table = Table(title="CyberCore Workflows")
+    table.add_column("Name", style="cyan")
+    table.add_column("Version")
+    table.add_column("Steps")
+    table.add_column("Description")
+    for wf in items:
+        table.add_row(wf["name"], wf["version"], str(wf["step_count"]), wf["description"])
+    console.print(table)
+
+
+@workflow_app.command("show")
+def workflows_show(name: str) -> None:
+    """Show the parsed definition of a built-in workflow."""
+    svc = _make_service()
+    wf = svc.get_workflow(name)
+    if wf is None:
+        typer.echo(f"Workflow '{name}' not found.", err=True)
+        raise typer.Exit(code=1)
+    _emit_json(wf.model_dump(mode="json"))
+
+
+@workflow_app.command("run")
+def workflows_run(
+    name_or_path: str,
+    inputs_json: Annotated[
+        str | None, typer.Option("--inputs", help="JSON object of workflow inputs.")
+    ] = None,
+    allow_scope: Annotated[bool, typer.Option("--allow-scope")] = False,
+    state_dir: Annotated[Path | None, typer.Option("--state-dir")] = None,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Run a built-in workflow by name or a local YAML file by path."""
+    svc = _make_service(state_dir)
+    inputs: dict[str, Any] = {}
+    if inputs_json:
+        try:
+            parsed = json.loads(inputs_json)
+        except json.JSONDecodeError as exc:
+            typer.echo(f"Invalid --inputs JSON: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        if not isinstance(parsed, dict):
+            typer.echo("--inputs must be a JSON object.", err=True)
+            raise typer.Exit(code=1)
+        inputs = parsed
+
+    candidate = Path(name_or_path)
+    if candidate.is_file():
+        wf = load_workflow_yaml(candidate)
+        res = WorkflowRunner(svc).run(wf, inputs=inputs, allow_scope=allow_scope)
+    else:
+        found = svc.run_workflow(name_or_path, inputs=inputs, allow_scope=allow_scope)
+        if found is None:
+            typer.echo(f"Workflow '{name_or_path}' not found.", err=True)
+            raise typer.Exit(code=1)
+        res = found
+
+    if json_output:
+        _emit_json(res.model_dump(mode="json"))
+    else:
+        tag = "[green]OK[/green]" if res.ok else "[red]FAILED[/red]"
+        console.print(
+            f"{tag} {res.workflow}: completed={res.completed_steps} "
+            f"skipped={res.skipped_steps} failed={res.failed_steps} blocked={res.blocked_steps}"
+        )
+    if not res.ok:
+        raise typer.Exit(code=1)

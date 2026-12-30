@@ -22,6 +22,7 @@ dependencies = [
     "pydantic-settings>=2.10.0",
     "typer>=0.16.0",
     "rich>=14.0.0",
+    "pyyaml>=6.0.2",
 ]
 
 [project.scripts]
@@ -69,5 +70,5 @@ warn_unreachable = true
 mypy_path = ["src"]
 
 [[tool.mypy.overrides]]
-module = ["fastmcp.*", "typer.*", "rich.*"]
+module = ["fastmcp.*", "typer.*", "rich.*", "yaml.*"]
 ignore_missing_imports = true

@@ -5,7 +5,7 @@ Open-source, self-hosted, model-agnostic cybersecurity execution and governance 
 CyberCore separates **reasoning** (Claude, Codex, OpenCode, or any MCP client) from **execution** (local process or future sandbox backends) behind a small, auditable core:
 
 - **Shared Core Service:** Both the `cybercore` CLI (Typer) and the FastMCP server call the same `CyberCoreService`.
-- **Focused MCP Surface (10 tools):** Avoids dumping 100+ raw tool schemas into LLM context windows and keeps approval decisions CLI-only so agents cannot self-approve risky actions.
+- **Focused MCP Surface (12 tools):** Avoids dumping 100+ raw tool schemas into LLM context windows and keeps approval decisions CLI-only so agents cannot self-approve risky actions.
 - **Runtime Policy & Scope Engine:** Enforces host/wildcard/CIDR allowlists, deny rules, risk tiers, shell-metacharacter rejection, and persisted approval tickets.
 - **Evidence Provenance & Output Paging:** Stores raw stdout/stderr with SHA-256 digests on disk, returns bounded summaries, supports paged reads, and exports SARIF 2.1.0.
 - **Cross-Platform First:** Built and tested on Windows and Linux/Kali (`shell=False`, UTF-8 decoding, process-tree timeout cleanup).
@@ -55,6 +55,18 @@ HTTP/SSE transport refuses non-loopback binds (`0.0.0.0`) by default and runs on
 | `http_probe` | `read_only` | built-in | Pure-Python HTTP/HTTPS header & security-header probe |
 | `nmap` | `active_recon` | `nmap` | Safe argv (`-oX -`), XML parsing into structured port findings |
 | `pd_httpx` | `active_recon` | `httpx` | Verifies ProjectDiscovery binary identity (rejects Python's `httpx` CLI) |
+
+## Workflows
+
+Declarative YAML workflows run every step through `CyberCoreService.run_tool()` with full scope, risk, approval, sandbox, and evidence enforcement:
+
+```bash
+uv run cybercore workflows list
+uv run cybercore workflows show web_quick_check
+uv run cybercore workflows run web_quick_check --inputs '{"target":"https://example.com"}' --allow-scope
+```
+
+Workflow schemas are strict (`extra="forbid"`), use `yaml.safe_load()` only, and substitute `{{ dotted.path }}` templates without `eval` or Jinja2.
 
 ## Docker Sandbox (Opt-in)
 

@@ -174,7 +174,7 @@ class DockerSandboxBackend:
                 timeout=10,
                 check=False,
             )
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             return {
                 "available": False,
                 "reason": f"Failed to run Docker CLI: {exc}",
