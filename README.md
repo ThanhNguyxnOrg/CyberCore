@@ -56,6 +56,27 @@ HTTP/SSE transport refuses non-loopback binds (`0.0.0.0`) by default and runs on
 | `nmap` | `active_recon` | `nmap` | Safe argv (`-oX -`), XML parsing into structured port findings |
 | `pd_httpx` | `active_recon` | `httpx` | Verifies ProjectDiscovery binary identity (rejects Python's `httpx` CLI) |
 
+## Docker Sandbox (Opt-in)
+
+`LocalProcessBackend` remains the default backend. To build the hardened worker image locally and opt in:
+
+```bash
+docker build -f Dockerfile.worker -t cybercore-worker:local .
+export CYBERCORE_BACKEND=docker
+export CYBERCORE_DOCKER_IMAGE=cybercore-worker:local
+```
+
+Hardened defaults enforced by `SandboxConfig`:
+- Non-root user (`65532:65532` — `root` / `0` rejected)
+- Read-only root filesystem (`--read-only`) + `tmpfs /tmp` (`noexec,nosuid,nodev`)
+- `--cap-drop ALL` and `--security-opt no-new-privileges:true`
+- CPU, memory, and PID limits (`--cpus`, `--memory`, `--pids-limit`)
+- Refuses any mount referencing `docker.sock`, `docker.pipe`, `docker_engine`, or `/var/run/docker`
+- Defaults to `--network none` (no network access inside the worker)
+- Optional `internal_proxy` mode verifies `Internal=true` at runtime before launching `docker run` (failing closed if the network is missing or unrestricted) and forwards `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` to an operator-managed or `EgressProxyServer` pinned-IP proxy (automatic sidecar lifecycle spawning is deferred to a follow-up slice)
+- Host in-process adapters (like `http_probe`) are **refused** under `CYBERCORE_BACKEND=docker` rather than silently executing on the host
+- External adapters use container-side binary names (never host paths) when running in Docker; `Dockerfile.worker` ships `nmap`, ProjectDiscovery `httpx`, and `ca-certificates` as non-root `65532:65532` (published to GHCR by `.github/workflows/docker-worker.yml`)
+
 ## Development
 
 ```bash
