@@ -1,12 +1,18 @@
-FROM python:3.12-slim
+# Stage 1: build ProjectDiscovery httpx cleanly for the target platform (amd64/arm64).
+FROM golang:1.24-bookworm AS pd_builder
+ENV CGO_ENABLED=0
+RUN go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest
 
-# Minimal non-root worker image for CyberCore's opt-in DockerSandboxBackend.
+# Stage 2: minimal non-root worker image for CyberCore's opt-in DockerSandboxBackend.
 # Never mount docker.sock or grant NET_ADMIN/CAP_SYS_ADMIN to this container.
+FROM python:3.12-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates nmap \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 65532 cybercore \
     && useradd --uid 65532 --gid 65532 --no-create-home --shell /usr/sbin/nologin cybercore
+
+COPY --from=pd_builder /go/bin/httpx /usr/local/bin/httpx
 
 USER 65532:65532
 WORKDIR /tmp

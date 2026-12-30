@@ -152,3 +152,43 @@ def test_docker_backend_uses_container_binary_name_not_host_path(
     assert len(captured) == 1
     assert "nmap" in captured[0]
     assert not any(tok.lower().endswith("nmap.exe") for tok in captured[0])
+
+
+def test_internal_proxy_refuses_non_internal_network_at_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run_non_internal(
+        cmd: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, b"false\n", b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run_non_internal)
+    backend = DockerSandboxBackend(
+        SandboxConfig(
+            network_mode="internal_proxy",
+            internal_network="unsafe-bridge",
+            proxy_url="http://proxy:8080",
+        )
+    )
+    denied = backend.execute(["nmap", "--version"])
+    assert denied.exit_code == 1
+    assert "Internal=true" in denied.stderr
+    assert len(calls) == 1
+    assert calls[0][:3] == ["docker", "network", "inspect"]
+
+    calls.clear()
+
+    def fake_run_internal(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append(cmd)
+        if cmd[:3] == ["docker", "network", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, b"true\n", b"")
+        return subprocess.CompletedProcess(cmd, 0, b"ok\n", b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run_internal)
+    allowed = backend.execute(["nmap", "--version"])
+    assert allowed.exit_code == 0
+    assert len(calls) == 2
+    assert calls[1][:2] == ["docker", "run"]

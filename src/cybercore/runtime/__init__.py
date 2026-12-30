@@ -5,6 +5,7 @@ from cybercore.runtime.docker import (
     SandboxConfig,
     build_docker_run_args,
     ensure_internal_network,
+    is_internal_network,
 )
 from cybercore.runtime.egress import EgressAllowlist, EgressProxyServer, build_egress_allowlist
 from cybercore.runtime.local import ExecutionBackend, LocalProcessBackend
@@ -19,4 +20,5 @@ __all__ = [
     "build_docker_run_args",
     "build_egress_allowlist",
     "ensure_internal_network",
+    "is_internal_network",
 ]

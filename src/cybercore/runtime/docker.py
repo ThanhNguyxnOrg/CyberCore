@@ -121,6 +121,18 @@ def build_docker_run_args(
     return args
 
 
+def is_internal_network(name: str, *, docker_binary: str = "docker") -> bool:
+    """Return ``True`` only if ``name`` exists and Docker reports ``Internal=true``."""
+    inspect = subprocess.run(  # noqa: S603
+        [docker_binary, "network", "inspect", name, "--format", "{{.Internal}}"],
+        capture_output=True,
+        check=False,
+    )
+    if inspect.returncode != 0:
+        return False
+    return inspect.stdout.decode("utf-8", errors="replace").strip().lower() == "true"
+
+
 def ensure_internal_network(name: str, *, docker_binary: str = "docker") -> bool:
     """Ensure a Docker network exists AND is truly ``Internal=true`` (no direct egress)."""
     inspect = subprocess.run(  # noqa: S603
@@ -192,6 +204,20 @@ class DockerSandboxBackend:
         cwd: Path | None = None,
     ) -> ExecutionResult:
         del cwd  # Worker executes inside the isolated container filesystem.
+        # Fail closed before launching if internal_proxy points at a non-internal network.
+        if self.config.network_mode == "internal_proxy":
+            net = self.config.internal_network
+            if not net or not is_internal_network(net, docker_binary=self.config.docker_binary):
+                return ExecutionResult(
+                    exit_code=1,
+                    stdout="",
+                    stderr=(
+                        f"Refusing to start container: Docker network '{net}' does not exist "
+                        "or is not configured with Internal=true."
+                    ),
+                    duration_ms=0,
+                    command=[],
+                )
         container_name = f"cybercore-{uuid4().hex[:12]}"
         argv = build_docker_run_args(self.config, command, container_name=container_name)
         start = time.monotonic()
