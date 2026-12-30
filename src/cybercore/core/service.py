@@ -1,0 +1,365 @@
+"""Shared application service invoked by both Typer CLI and FastMCP server."""
+
+from __future__ import annotations
+
+import platform
+from typing import Any
+
+from pydantic import ValidationError
+
+from cybercore import __version__
+from cybercore.adapters import register_default_adapters
+from cybercore.core.config import CyberCoreSettings
+from cybercore.core.registry import ToolRegistry
+from cybercore.domain.models import (
+    ApprovalRequest,
+    ApprovalStatus,
+    ErrorCode,
+    EvidenceRecord,
+    ProbeResult,
+    Provenance,
+    ScopePolicy,
+    ToolError,
+    ToolManifest,
+    ToolRunResponse,
+)
+from cybercore.evidence.store import EvidenceStore, OutputStore, export_sarif
+from cybercore.policy.engine import ApprovalStore, PermissionEngine, canonical_args_sha256
+from cybercore.runtime.local import ExecutionBackend, LocalProcessBackend
+
+
+class CyberCoreService:
+    """Single orchestration boundary ensuring CLI and MCP share identical governance."""
+
+    def __init__(
+        self,
+        settings: CyberCoreSettings | None = None,
+        *,
+        registry: ToolRegistry | None = None,
+        backend: ExecutionBackend | None = None,
+        policy: ScopePolicy | None = None,
+    ) -> None:
+        self.settings = settings or CyberCoreSettings()
+        self.backend: ExecutionBackend = backend or LocalProcessBackend()
+        self.approvals = ApprovalStore(self.settings.approvals_path)
+        self.outputs = OutputStore(self.settings.outputs_dir)
+        self.evidence = EvidenceStore(self.settings.evidence_path)
+        self.policy = policy or self.settings.build_scope_policy()
+        self.permissions = PermissionEngine(self.policy, self.approvals)
+        if registry is None:
+            self.registry = ToolRegistry()
+            register_default_adapters(self.registry)
+        else:
+            self.registry = registry
+
+    def health_check(self) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "version": __version__,
+            "session_id": self.settings.session_id,
+            "platform": platform.system(),
+            "platform_release": platform.release(),
+            "python": platform.python_version(),
+            "tool_count": len(self.registry.list_manifests()),
+            "state_dir": str(self.settings.state_dir),
+        }
+
+    def doctor(self) -> dict[str, Any]:
+        probes: list[ProbeResult] = self.registry.probe_all(self.backend)
+        available = [p.tool for p in probes if p.available]
+        missing = [p.tool for p in probes if not p.available]
+        return {
+            "status": "ok" if available else "degraded",
+            "platform": platform.system(),
+            "available_tools": available,
+            "unavailable_tools": missing,
+            "probes": [p.model_dump(mode="json") for p in probes],
+        }
+
+    def list_tools(self, *, category: str | None = None) -> list[ToolManifest]:
+        return self.registry.list_manifests(category=category)
+
+    def describe_tool(self, name: str) -> dict[str, Any] | None:
+        return self.registry.describe(name)
+
+    def run_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        approval_id: str | None = None,
+        allow_scope: bool = False,
+        timeout_seconds: int | None = None,
+    ) -> ToolRunResponse:
+        adapter = self.registry.get(name)
+        if adapter is None:
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=ErrorCode.TOOL_NOT_FOUND,
+                    message=f"Tool '{name}' is not registered.",
+                    remediation="Call list_tools to inspect available adapters.",
+                ),
+            )
+
+        try:
+            params = adapter.input_model.model_validate(arguments or {})
+        except ValidationError as exc:
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=ErrorCode.INVALID_INPUT,
+                    message=f"Invalid arguments for '{name}'.",
+                    remediation="Call describe_tool to check the required input schema.",
+                    details={"validation_errors": exc.errors()},
+                ),
+            )
+
+        target = adapter.extract_target(params)
+        active_policy = (
+            self.policy.model_copy(update={"allow_all": True}) if allow_scope else self.policy
+        )
+        engine = PermissionEngine(active_policy, self.approvals)
+
+        # Build argv before execution so unsafe argument checks cover all generated tokens.
+        probe = adapter.probe(self.backend)
+        if not probe.available:
+            code = (
+                ErrorCode.BINARY_MISMATCH
+                if probe.reason and "not ProjectDiscovery" in probe.reason
+                else ErrorCode.BINARY_MISSING
+            )
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=code,
+                    message=probe.reason or f"Tool '{name}' is not available.",
+                    remediation=probe.remediation,
+                ),
+            )
+
+        command: list[str] = []
+        if adapter.manifest.binary is not None:
+            try:
+                command = adapter.build_command(params, binary_path=probe.binary_path)
+            except ValueError as exc:
+                return ToolRunResponse(
+                    ok=False,
+                    tool=name,
+                    error=ToolError(
+                        code=ErrorCode.INVALID_INPUT,
+                        message=str(exc),
+                        remediation="Call describe_tool to check valid parameter constraints.",
+                    ),
+                )
+
+        timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else self.settings.default_timeout_seconds
+        )
+        if timeout < 1 or timeout > 3600:
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=ErrorCode.INVALID_INPUT,
+                    message=f"timeout_seconds={timeout} is out of bounds (must be 1..3600).",
+                    remediation="Pass timeout_seconds between 1 and 3600.",
+                ),
+            )
+        canonical_args = {
+            "arguments": params.model_dump(mode="json"),
+            "timeout_seconds": timeout,
+        }
+        # External redirect following cannot be re-checked against ScopePolicy per hop.
+        if (
+            not active_policy.allow_all
+            and getattr(params, "follow_redirects", False) is True
+            and adapter.manifest.binary is not None
+        ):
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=ErrorCode.SCOPE_DENIED,
+                    message=(
+                        f"Tool '{name}' cannot use follow_redirects=True under scoped policy "
+                        "because redirect hops cannot be verified against ScopePolicy."
+                    ),
+                    remediation="Set follow_redirects=False or explicitly authorize allow_scope.",
+                ),
+            )
+
+        decision = engine.evaluate(
+            adapter.manifest,
+            target=target,
+            arguments=command[1:] if len(command) > 1 else None,
+            canonical_arguments=canonical_args,
+            approval_id=approval_id,
+        )
+        if not decision.allowed:
+            created_approval_id: str | None = None
+            if decision.requires_approval:
+                ticket = self.approvals.create(
+                    tool=name,
+                    target=target,
+                    risk_level=adapter.manifest.risk_level,
+                    arguments=canonical_args,
+                    reason=decision.reason,
+                )
+                created_approval_id = ticket.id
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                approval_id=created_approval_id,
+                error=ToolError(
+                    code=decision.code or ErrorCode.SCOPE_DENIED,
+                    message=decision.reason,
+                    remediation=decision.remediation,
+                ),
+            )
+
+        if approval_id:
+            consumed = self.approvals.consume(
+                approval_id,
+                tool=name,
+                target=target,
+                arguments_sha256=canonical_args_sha256(canonical_args),
+            )
+            if consumed is None:
+                return ToolRunResponse(
+                    ok=False,
+                    tool=name,
+                    error=ToolError(
+                        code=ErrorCode.APPROVAL_REQUIRED,
+                        message=(
+                            f"Approval ticket '{approval_id}' was already consumed, expired, "
+                            "or does not match exact execution parameters."
+                        ),
+                        remediation="Request and approve a fresh ticket for this execution.",
+                    ),
+                )
+
+        in_process = adapter.execute_in_process(params)
+        if in_process is not None:
+            exec_result = in_process
+        else:
+            exec_result = self.backend.execute(command, timeout_seconds=timeout)
+
+        stdout_meta = self.outputs.put(exec_result.stdout, suffix="out.txt")
+        stderr_meta = (
+            self.outputs.put(exec_result.stderr, suffix="err.txt") if exec_result.stderr else None
+        )
+        truncated = len(exec_result.stdout) > self.settings.inline_output_chars
+
+        if exec_result.timed_out:
+            rec = self.evidence.append(
+                EvidenceRecord(
+                    session_id=self.settings.session_id,
+                    tool=name,
+                    tool_version=probe.version or adapter.manifest.version,
+                    target=target,
+                    risk_level=adapter.manifest.risk_level,
+                    provenance=Provenance.OBSERVATION,
+                    summary=f"{name} timed out after {timeout}s",
+                    arguments=params.model_dump(mode="json"),
+                    exit_code=exec_result.exit_code,
+                    duration_ms=exec_result.duration_ms,
+                    stdout_ref=stdout_meta.ref,
+                    stderr_ref=stderr_meta.ref if stderr_meta else None,
+                    stdout_sha256=stdout_meta.sha256,
+                    stderr_sha256=stderr_meta.sha256 if stderr_meta else None,
+                    stdout_bytes=stdout_meta.byte_length,
+                    stderr_bytes=stderr_meta.byte_length if stderr_meta else 0,
+                    truncated=truncated,
+                    limitations=[f"Timed out after {timeout} seconds."],
+                )
+            )
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                evidence_id=rec.id,
+                stdout_ref=stdout_meta.ref,
+                stderr_ref=stderr_meta.ref if stderr_meta else None,
+                truncated=truncated,
+                error=ToolError(
+                    code=ErrorCode.EXECUTION_TIMEOUT,
+                    message=f"Tool '{name}' timed out after {timeout} seconds.",
+                    remediation="Increase timeout_seconds or narrow the target/port range.",
+                ),
+            )
+
+        parsed = adapter.parse_output(exec_result, params)
+        rec = self.evidence.append(
+            EvidenceRecord(
+                session_id=self.settings.session_id,
+                tool=name,
+                tool_version=probe.version or adapter.manifest.version,
+                target=target,
+                risk_level=adapter.manifest.risk_level,
+                provenance=Provenance.OBSERVATION,
+                summary=parsed.summary,
+                arguments=params.model_dump(mode="json"),
+                exit_code=exec_result.exit_code,
+                duration_ms=exec_result.duration_ms,
+                stdout_ref=stdout_meta.ref,
+                stderr_ref=stderr_meta.ref if stderr_meta else None,
+                stdout_sha256=stdout_meta.sha256,
+                stderr_sha256=stderr_meta.sha256 if stderr_meta else None,
+                stdout_bytes=stdout_meta.byte_length,
+                stderr_bytes=stderr_meta.byte_length if stderr_meta else 0,
+                truncated=truncated,
+                data=parsed.data,
+                findings=parsed.findings,
+                limitations=parsed.limitations,
+            )
+        )
+
+        ok = exec_result.exit_code == 0
+        err = (
+            None
+            if ok
+            else ToolError(
+                code=ErrorCode.EXECUTION_FAILED,
+                message=f"Tool '{name}' exited with code {exec_result.exit_code}.",
+                remediation=f"Inspect stderr with read_output(ref='{stderr_meta.ref}')."
+                if stderr_meta
+                else None,
+            )
+        )
+        return ToolRunResponse(
+            ok=ok,
+            tool=name,
+            evidence_id=rec.id,
+            summary=parsed.summary,
+            data=parsed.data,
+            findings=parsed.findings,
+            stdout_ref=stdout_meta.ref,
+            stderr_ref=stderr_meta.ref if stderr_meta else None,
+            truncated=truncated,
+            limitations=parsed.limitations,
+            error=err,
+        )
+
+    def list_evidence(self, *, limit: int = 50, tool: str | None = None) -> list[EvidenceRecord]:
+        return self.evidence.list_records(limit=limit, tool=tool)
+
+    def get_evidence(self, evidence_id: str) -> EvidenceRecord | None:
+        return self.evidence.get(evidence_id)
+
+    def read_output(self, ref: str, *, offset: int = 0, limit: int = 4000) -> dict[str, Any]:
+        return self.outputs.read_page(ref, offset=offset, limit=limit)
+
+    def export_sarif(self, *, tool: str | None = None) -> dict[str, Any]:
+        records = self.evidence.list_records(limit=10000, tool=tool)
+        return export_sarif(records, tool_version=__version__)
+
+    def list_approvals(self, status: ApprovalStatus | None = None) -> list[ApprovalRequest]:
+        return self.approvals.list_all(status=status)
+
+    def decide_approval(self, approval_id: str, *, approve: bool) -> ApprovalRequest | None:
+        return self.approvals.decide(approval_id, approve=approve)
