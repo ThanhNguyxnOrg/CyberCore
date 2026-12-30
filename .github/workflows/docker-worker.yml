@@ -35,9 +35,18 @@ jobs:
         with:
           context: .
           file: Dockerfile.worker
+          load: ${{ github.event_name == 'pull_request' }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: |
             ghcr.io/thanhnguyxnorg/cybercore-worker:0.1.0
             ghcr.io/thanhnguyxnorg/cybercore-worker:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Smoke test hardened worker image
+        if: github.event_name == 'pull_request'
+        run: |
+          IMAGE=ghcr.io/thanhnguyxnorg/cybercore-worker:0.1.0
+          FLAGS="--rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m --cap-drop ALL --security-opt no-new-privileges:true"
+          test "$(docker run $FLAGS "$IMAGE" id -u)" = "65532"
+          docker run $FLAGS "$IMAGE" nmap --version
+          docker run $FLAGS "$IMAGE" httpx -version 2>&1 | grep -iE "projectdiscovery|current version"

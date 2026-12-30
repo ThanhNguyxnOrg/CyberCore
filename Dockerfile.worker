@@ -1,7 +1,7 @@
-# Stage 1: build ProjectDiscovery httpx cleanly for the target platform (amd64/arm64).
-FROM golang:1.24-bookworm AS pd_builder
+# Stage 1: build pinned ProjectDiscovery httpx reproducibly (amd64/arm64).
+FROM golang:1.27-bookworm AS pd_builder
 ENV CGO_ENABLED=0
-RUN go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest
+RUN go install -v github.com/projectdiscovery/httpx/cmd/httpx@v1.13.1
 
 # Stage 2: minimal non-root worker image for CyberCore's opt-in DockerSandboxBackend.
 # Never mount docker.sock or grant NET_ADMIN/CAP_SYS_ADMIN to this container.
