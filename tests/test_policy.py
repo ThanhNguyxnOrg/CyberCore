@@ -1,7 +1,14 @@
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from cybercore.domain.models import ErrorCode, RiskLevel, ScopePolicy, ToolManifest
-from cybercore.policy.engine import ApprovalStore, PermissionEngine, extract_host
+from cybercore.domain.models import ApprovalStatus, ErrorCode, RiskLevel, ScopePolicy, ToolManifest
+from cybercore.policy.engine import (
+    ApprovalStore,
+    PermissionEngine,
+    canonical_args_sha256,
+    extract_host,
+)
 
 
 def _manifest(
@@ -70,6 +77,74 @@ def test_private_ip_block() -> None:
     assert engine.evaluate(_manifest(), target="93.184.216.34").allowed
 
 
+def test_mixed_broad_cidr_cannot_bypass_private_ip_block() -> None:
+    policy = ScopePolicy(allowed_cidrs=["128.0.0.0/1"], allow_private_ips=False)
+    engine = PermissionEngine(policy)
+    decision = engine.evaluate(_manifest(), target="128.0.0.0/1")
+    assert not decision.allowed
+    assert decision.code == ErrorCode.SCOPE_DENIED
+
+
+def test_approval_store_concurrent_consume_allows_exactly_one_winner(tmp_path: Path) -> None:
+    store = ApprovalStore(tmp_path / "approvals.db")
+    args = {"target": "example.com", "timeout_seconds": 30}
+    ticket = store.create(
+        tool="sample",
+        target="example.com",
+        risk_level=RiskLevel.INTRUSIVE,
+        arguments=args,
+        reason="test concurrency",
+    )
+    assert store.decide(ticket.id, approve=True) is not None
+    digest = canonical_args_sha256(args)
+
+    def try_consume(_: int) -> bool:
+        return (
+            store.consume(
+                ticket.id,
+                tool="sample",
+                target="example.com",
+                arguments_sha256=digest,
+            )
+            is not None
+        )
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        results = list(pool.map(try_consume, range(10)))
+    assert sum(results) == 1
+    assert store.get(ticket.id) is not None
+    assert store.get(ticket.id).status == ApprovalStatus.CONSUMED  # type: ignore[union-attr]
+
+
+def test_expired_approval_ticket_fails_closed(tmp_path: Path) -> None:
+    store = ApprovalStore(tmp_path / "approvals.db", ttl_seconds=1)
+    args = {"target": "example.com", "timeout_seconds": 30}
+    ticket = store.create(
+        tool="sample",
+        target="example.com",
+        risk_level=RiskLevel.INTRUSIVE,
+        arguments=args,
+        reason="test ttl",
+        ttl_seconds=1,
+    )
+    assert store.decide(ticket.id, approve=True) is not None
+    time.sleep(1.1)
+    fetched = store.get(ticket.id)
+    assert fetched is not None
+    assert fetched.status == ApprovalStatus.EXPIRED
+    engine = PermissionEngine(
+        ScopePolicy(allow_all=True, max_auto_risk=RiskLevel.ACTIVE_RECON), store
+    )
+    dec = engine.evaluate(
+        _manifest(RiskLevel.INTRUSIVE),
+        target="example.com",
+        canonical_arguments=args,
+        approval_id=ticket.id,
+    )
+    assert not dec.allowed
+    assert store.consume(ticket.id) is None
+
+
 def test_unsafe_argument_rejected() -> None:
     engine = PermissionEngine(ScopePolicy(allow_all=True))
     decision = engine.evaluate(_manifest(), target="example.com", arguments=["-p", "80;whoami"])
@@ -78,7 +153,7 @@ def test_unsafe_argument_rejected() -> None:
 
 
 def test_risk_blocking_and_approval_ticket_flow(tmp_path: Path) -> None:
-    store = ApprovalStore(tmp_path / "approvals.json")
+    store = ApprovalStore(tmp_path / "approvals.db")
     policy = ScopePolicy(
         allow_all=True,
         max_auto_risk=RiskLevel.ACTIVE_RECON,

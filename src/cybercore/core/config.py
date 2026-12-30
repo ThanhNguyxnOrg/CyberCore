@@ -36,7 +36,7 @@ class CyberCoreSettings(BaseSettings):
 
     @property
     def approvals_path(self) -> Path:
-        return self.state_dir / "approvals.json"
+        return self.state_dir / "approvals.db"
 
     def build_scope_policy(self) -> ScopePolicy:
         return ScopePolicy(

@@ -59,3 +59,78 @@ def test_service_end_to_end_http_probe_and_scope(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_service_approval_binds_effective_timeout(tmp_path: Path) -> None:
+    settings = CyberCoreSettings(
+        state_dir=tmp_path / "state",
+        allow_all_targets=True,
+    )
+    from pydantic import BaseModel
+
+    from cybercore.core.registry import ToolRegistry
+    from cybercore.domain.models import ExecutionResult, RiskLevel, ToolManifest
+    from cybercore.sdk.adapter import ParsedToolOutput, ToolAdapter
+
+    class DummyInput(BaseModel):
+        target: str
+
+    class DummyAdapter(ToolAdapter):
+        manifest = ToolManifest(
+            name="dummy_intrusive",
+            category="test",
+            summary="Dummy intrusive tool",
+            risk_level=RiskLevel.INTRUSIVE,
+            binary=None,
+            requires_target=True,
+        )
+        input_model = DummyInput
+
+        def build_command(self, params: BaseModel, binary_path: str | None = None) -> list[str]:
+            return []
+
+        def execute_in_process(self, params: BaseModel) -> ExecutionResult:
+            return ExecutionResult(exit_code=0, stdout="ok", stderr="", duration_ms=1)
+
+        def parse_output(self, result: ExecutionResult, params: BaseModel) -> ParsedToolOutput:
+            return ParsedToolOutput(summary="ok")
+
+    reg = ToolRegistry()
+    reg.register(DummyAdapter())
+    svc = CyberCoreService(settings=settings, registry=reg)
+
+    first = svc.run_tool("dummy_intrusive", {"target": "example.com"}, timeout_seconds=15)
+    assert not first.ok
+    assert first.approval_id is not None
+    assert svc.decide_approval(first.approval_id, approve=True) is not None
+
+    # Replaying with a larger timeout must be rejected.
+    tampered = svc.run_tool(
+        "dummy_intrusive",
+        {"target": "example.com"},
+        approval_id=first.approval_id,
+        timeout_seconds=300,
+    )
+    assert not tampered.ok
+    assert tampered.error is not None
+    assert tampered.error.code == ErrorCode.APPROVAL_REQUIRED
+
+    # Matching timeout succeeds once.
+    ok_run = svc.run_tool(
+        "dummy_intrusive",
+        {"target": "example.com"},
+        approval_id=first.approval_id,
+        timeout_seconds=15,
+    )
+    assert ok_run.ok
+
+    # Replay after consumption is rejected.
+    replay = svc.run_tool(
+        "dummy_intrusive",
+        {"target": "example.com"},
+        approval_id=first.approval_id,
+        timeout_seconds=15,
+    )
+    assert not replay.ok
+    assert replay.error is not None
+    assert replay.error.code == ErrorCode.APPROVAL_REQUIRED

@@ -131,13 +131,15 @@ class ApprovalStatus(StrEnum):
     APPROVED = "approved"
     DENIED = "denied"
     CONSUMED = "consumed"
+    EXPIRED = "expired"
 
 
 class ApprovalRequest(BaseModel):
-    """Persisted single-use approval ticket bound to exact tool, target, and arguments."""
+    """Persisted single-use, expiring approval ticket bound to exact execution parameters."""
 
     id: str = Field(default_factory=lambda: uuid4().hex[:12])
     created_at: datetime = Field(default_factory=utc_now)
+    expires_at: datetime | None = None
     tool: str
     target: str | None = None
     risk_level: RiskLevel

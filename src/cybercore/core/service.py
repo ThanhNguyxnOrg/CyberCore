@@ -24,7 +24,7 @@ from cybercore.domain.models import (
     ToolRunResponse,
 )
 from cybercore.evidence.store import EvidenceStore, OutputStore, export_sarif
-from cybercore.policy.engine import ApprovalStore, PermissionEngine
+from cybercore.policy.engine import ApprovalStore, PermissionEngine, canonical_args_sha256
 from cybercore.runtime.local import ExecutionBackend, LocalProcessBackend
 
 
@@ -156,7 +156,11 @@ class CyberCoreService:
                     ),
                 )
 
-        canonical_args = params.model_dump(mode="json")
+        timeout = timeout_seconds or self.settings.default_timeout_seconds
+        canonical_args = {
+            "arguments": params.model_dump(mode="json"),
+            "timeout_seconds": timeout,
+        }
         # External redirect following cannot be re-checked against ScopePolicy per hop.
         if (
             not active_policy.allow_all
@@ -206,19 +210,26 @@ class CyberCoreService:
             )
 
         if approval_id:
-            consumed = self.approvals.consume(approval_id)
+            consumed = self.approvals.consume(
+                approval_id,
+                tool=name,
+                target=target,
+                arguments_sha256=canonical_args_sha256(canonical_args),
+            )
             if consumed is None:
                 return ToolRunResponse(
                     ok=False,
                     tool=name,
                     error=ToolError(
                         code=ErrorCode.APPROVAL_REQUIRED,
-                        message=f"Approval ticket '{approval_id}' was already consumed or invalid.",
+                        message=(
+                            f"Approval ticket '{approval_id}' was already consumed, expired, "
+                            "or does not match exact execution parameters."
+                        ),
                         remediation="Request and approve a fresh ticket for this execution.",
                     ),
                 )
 
-        timeout = timeout_seconds or self.settings.default_timeout_seconds
         in_process = adapter.execute_in_process(params)
         if in_process is not None:
             exec_result = in_process
