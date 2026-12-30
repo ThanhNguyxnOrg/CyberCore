@@ -258,6 +258,15 @@ def test_trivy_parsing_and_allowed_paths_enforcement(
                             "StartLine": 3,
                             "EndLine": 3,
                             "Match": "AKIAIOSFODNN7EXAMPLE",
+                            "Code": {
+                                "Lines": [
+                                    {
+                                        "Number": 3,
+                                        "Content": "aws_key = 'SECRET_CONTENT_LINE'",
+                                        "Highlighted": "SECRET_HIGHLIGHTED_VALUE",
+                                    }
+                                ]
+                            },
                         }
                     ],
                 }
@@ -311,6 +320,8 @@ def test_trivy_parsing_and_allowed_paths_enforcement(
     assert allowed.stdout_ref is not None
     persisted = svc.read_output(allowed.stdout_ref)["content"]
     assert "AKIAIOSFODNN7EXAMPLE" not in persisted
+    assert "SECRET_CONTENT_LINE" not in persisted
+    assert "SECRET_HIGHLIGHTED_VALUE" not in persisted
     assert "[REDACTED]" in persisted
 
 
@@ -360,3 +371,25 @@ def test_subdomain_enum_workflow_rechecks_scope_before_pd_httpx(
     assert by_id["probe_discovered[0]"].status == StepStatus.BLOCKED
     assert by_id["probe_discovered[0]"].error_code == ErrorCode.SCOPE_DENIED.value
     assert by_id["probe_discovered[1]"].status == StepStatus.OK
+
+
+def test_docker_backend_fails_closed_for_unmounted_trivy_fs_and_nuclei(tmp_path: Path) -> None:
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(
+            state_dir=tmp_path / "docker",
+            backend="docker",
+            allow_all_targets=True,
+            allow_private_ips=True,
+        )
+    )
+    trivy_resp = svc.run_tool("trivy", {"target": ".", "scan_type": "fs"})
+    assert not trivy_resp.ok
+    assert trivy_resp.error is not None
+    assert trivy_resp.error.code == ErrorCode.RISK_DENIED
+
+    tpl = tmp_path / "t.yaml"
+    tpl.write_text("id: t\n", encoding="utf-8")
+    nuclei_resp = svc.run_tool("nuclei", {"target": "https://example.com", "templates": ["t.yaml"]})
+    assert not nuclei_resp.ok
+    assert nuclei_resp.error is not None
+    assert nuclei_resp.error.code == ErrorCode.RISK_DENIED

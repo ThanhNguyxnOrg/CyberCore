@@ -200,6 +200,38 @@ class CyberCoreService:
                 ),
             )
 
+        # Fail closed when host files/templates are not automatically bind-mounted into Docker.
+        if is_docker and name == "trivy" and getattr(params, "scan_type", None) == "fs":
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=ErrorCode.RISK_DENIED,
+                    message=(
+                        "Trivy filesystem scans cannot run automatically in DockerSandboxBackend "
+                        "because host repository paths are not bind-mounted into the worker."
+                    ),
+                    remediation=(
+                        "Run trivy fs with CYBERCORE_BACKEND=local, or scan a container image "
+                        "with scan_type='image'."
+                    ),
+                ),
+            )
+        if is_docker and name == "nuclei":
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=ErrorCode.RISK_DENIED,
+                    message=(
+                        "Nuclei local template scans cannot run automatically in "
+                        "DockerSandboxBackend because approved host templates are not "
+                        "bind-mounted into the worker container."
+                    ),
+                    remediation="Run nuclei with CYBERCORE_BACKEND=local.",
+                ),
+            )
+
         # Under Docker, resolve external binaries by container-side name (never Windows host path).
         if is_docker:
             command_binary: str | None = adapter.manifest.binary

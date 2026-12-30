@@ -54,5 +54,42 @@ jobs:
           docker run $FLAGS "$IMAGE" nuclei -version 2>&1 | grep -iE "projectdiscovery|nuclei engine version|current version"
           docker run $FLAGS "$IMAGE" trivy --version
           mkdir -p /tmp/tpl
-          printf "id: smoke-test\ninfo:\n  name: Smoke\n  author: cybercore\n  severity: info\n" > /tmp/tpl/smoke.yaml
-          docker run $FLAGS -v /tmp/tpl:/tpl:ro "$IMAGE" nuclei -validate -t /tpl/smoke.yaml -disable-update-check
+          cat <<'EOF' > /tmp/tpl/smoke.yaml
+          id: cybercore-smoke-test
+          info:
+            name: CyberCore Smoke Test
+            author: cybercore
+            severity: info
+          http:
+            - method: GET
+              path:
+                - "{{BaseURL}}/"
+              matchers:
+                - type: word
+                  words:
+                    - "cybercore-ok"
+          EOF
+          docker run $FLAGS -v /tmp/tpl:/tpl:ro "$IMAGE" sh -c '
+            python3 -c "
+          import http.server, threading
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  b = b\"cybercore-ok\"
+                  self.send_response(200)
+                  self.send_header(\"Content-Length\", str(len(b)))
+                  self.end_headers()
+                  self.wfile.write(b)
+              def log_message(self, *a): pass
+          s = http.server.HTTPServer((\"127.0.0.1\", 18080), H)
+          threading.Thread(target=s.serve_forever, daemon=True).start()
+          import subprocess, sys
+          r = subprocess.run(
+              [\"nuclei\", \"-u\", \"http://127.0.0.1:18080\", \"-t\", \"/tpl/smoke.yaml\",
+               \"-jsonl\", \"-silent\", \"-no-interactsh\", \"-disable-update-check\"],
+              capture_output=True, text=True, check=False, timeout=30,
+          )
+          sys.stdout.write(r.stdout)
+          sys.stderr.write(r.stderr)
+          sys.exit(0 if \"cybercore-smoke-test\" in r.stdout else 1)
+          "
+          '
