@@ -25,6 +25,7 @@ from cybercore.domain.models import (
 )
 from cybercore.evidence.store import EvidenceStore, OutputStore, export_sarif
 from cybercore.policy.engine import ApprovalStore, PermissionEngine, canonical_args_sha256
+from cybercore.runtime.docker import DockerSandboxBackend, SandboxConfig
 from cybercore.runtime.local import ExecutionBackend, LocalProcessBackend
 
 
@@ -40,7 +41,21 @@ class CyberCoreService:
         policy: ScopePolicy | None = None,
     ) -> None:
         self.settings = settings or CyberCoreSettings()
-        self.backend: ExecutionBackend = backend or LocalProcessBackend()
+        if backend is not None:
+            self.backend: ExecutionBackend = backend
+        elif self.settings.backend == "docker":
+            self.backend = DockerSandboxBackend(
+                SandboxConfig(
+                    image=self.settings.docker_image,
+                    network_mode=self.settings.docker_network_mode,
+                    internal_network=self.settings.docker_internal_network,
+                    memory_limit=self.settings.docker_memory_limit,
+                    cpus=self.settings.docker_cpus,
+                    pids_limit=self.settings.docker_pids_limit,
+                )
+            )
+        else:
+            self.backend = LocalProcessBackend()
         self.approvals = ApprovalStore(self.settings.approvals_path)
         self.outputs = OutputStore(self.settings.outputs_dir)
         self.evidence = EvidenceStore(self.settings.evidence_path)
@@ -57,6 +72,7 @@ class CyberCoreService:
             "status": "ok",
             "version": __version__,
             "session_id": self.settings.session_id,
+            "backend": self.settings.backend,
             "platform": platform.system(),
             "platform_release": platform.release(),
             "python": platform.python_version(),
@@ -68,9 +84,12 @@ class CyberCoreService:
         probes: list[ProbeResult] = self.registry.probe_all(self.backend)
         available = [p.tool for p in probes if p.available]
         missing = [p.tool for p in probes if not p.available]
+        docker_status = DockerSandboxBackend().probe_daemon()
         return {
             "status": "ok" if available else "degraded",
+            "backend": self.settings.backend,
             "platform": platform.system(),
+            "docker": docker_status,
             "available_tools": available,
             "unavailable_tools": missing,
             "probes": [p.model_dump(mode="json") for p in probes],

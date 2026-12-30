@@ -56,6 +56,22 @@ HTTP/SSE transport refuses non-loopback binds (`0.0.0.0`) by default and runs on
 | `nmap` | `active_recon` | `nmap` | Safe argv (`-oX -`), XML parsing into structured port findings |
 | `pd_httpx` | `active_recon` | `httpx` | Verifies ProjectDiscovery binary identity (rejects Python's `httpx` CLI) |
 
+## Docker Sandbox (Opt-in)
+
+`LocalProcessBackend` remains the default backend. To run external commands inside a hardened Docker container:
+
+```bash
+export CYBERCORE_BACKEND=docker
+```
+
+Hardened defaults enforced by `SandboxConfig`:
+- Non-root user (`65532:65532` — `root` / `0` rejected)
+- Read-only root filesystem (`--read-only`) + `tmpfs /tmp` (`noexec,nosuid,nodev`)
+- `--cap-drop ALL` and `--security-opt no-new-privileges:true`
+- CPU, memory, and PID limits (`--cpus`, `--memory`, `--pids-limit`)
+- Refuses any mount referencing `docker.sock`, `docker.pipe`, or `/var/run/docker`
+- Defaults to `--network none`; optional `internal_proxy` mode pairs an `--internal` Docker network with `EgressProxyServer`, which connects **only** to pre-validated pinned IPs (eliminating DNS TOCTOU/rebinding)
+
 ## Development
 
 ```bash

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import Field
@@ -26,6 +27,13 @@ class CyberCoreSettings(BaseSettings):
     allowed_cidrs: list[str] = Field(default_factory=list)
     denied_hosts: list[str] = Field(default_factory=list)
     max_auto_risk: RiskLevel = RiskLevel.ACTIVE_RECON
+    backend: Literal["local", "docker"] = "local"
+    docker_image: str = "ghcr.io/thanhnguyxnorg/cybercore-worker:0.1.0"
+    docker_network_mode: Literal["none", "internal_proxy"] = "none"
+    docker_internal_network: str | None = None
+    docker_memory_limit: str = "512m"
+    docker_cpus: float = Field(default=1.0, ge=0.1, le=16.0)
+    docker_pids_limit: int = Field(default=128, ge=16, le=4096)
 
     @property
     def evidence_path(self) -> Path:
