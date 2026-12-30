@@ -111,7 +111,7 @@ class ScopePolicy(BaseModel):
     max_auto_risk: RiskLevel = RiskLevel.ACTIVE_RECON
     require_approval_above: RiskLevel | None = RiskLevel.ACTIVE_RECON
     blocked_risks: list[RiskLevel] = Field(default_factory=lambda: [RiskLevel.EXPLOIT])
-    allow_private_ips: bool = True
+    allow_private_ips: bool = False
 
 
 class PolicyDecision(BaseModel):

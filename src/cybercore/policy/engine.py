@@ -6,6 +6,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import socket
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -46,6 +47,7 @@ _NON_PUBLIC_V4: tuple[ipaddress.IPv4Network, ...] = (
 _NON_PUBLIC_V6: tuple[ipaddress.IPv6Network, ...] = (
     ipaddress.IPv6Network("::/128"),
     ipaddress.IPv6Network("::1/128"),
+    ipaddress.IPv6Network("::ffff:0:0/96"),
     ipaddress.IPv6Network("fc00::/7"),
     ipaddress.IPv6Network("fe80::/10"),
     ipaddress.IPv6Network("ff00::/8"),
@@ -113,9 +115,28 @@ def _overlaps_non_public(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> 
 
 
 def _is_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return _is_non_public_ip(addr.ipv4_mapped)
     if isinstance(addr, ipaddress.IPv4Address):
         return any(addr in blocked for blocked in _NON_PUBLIC_V4)
     return any(addr in blocked for blocked in _NON_PUBLIC_V6)
+
+
+def resolve_host_ips(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Resolve a hostname to deduplicated IPv4/IPv6 addresses via system DNS."""
+    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    seen: set[str] = set()
+    for info in infos:
+        sockaddr = info[4]
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        if raw_ip in seen:
+            continue
+        parsed = _is_ip(raw_ip)
+        if parsed is not None:
+            seen.add(raw_ip)
+            ips.append(parsed)
+    return ips
 
 
 def _host_matches_pattern(host: str, pattern: str) -> bool:
@@ -504,13 +525,43 @@ class PermissionEngine:
                 )
 
         addr = _is_ip(host)
-        if addr is not None and not self.policy.allow_private_ips and _is_non_public_ip(addr):
-            return PolicyDecision(
-                allowed=False,
-                code=ErrorCode.SCOPE_DENIED,
-                reason=f"Private/non-public IP '{host}' is blocked by allow_private_ips=False.",
-                remediation="Enable allow_private_ips or use an authorized public target.",
-            )
+        if addr is not None:
+            if not self.policy.allow_private_ips and _is_non_public_ip(addr):
+                return PolicyDecision(
+                    allowed=False,
+                    code=ErrorCode.SCOPE_DENIED,
+                    reason=f"Private/non-public IP '{host}' is blocked by allow_private_ips=False.",
+                    remediation="Enable allow_private_ips or use an authorized public target.",
+                )
+        elif not self.policy.allow_private_ips:
+            # Resolve hostnames and fail closed if any resolved address is non-public.
+            try:
+                resolved_ips = resolve_host_ips(host)
+            except OSError as exc:
+                return PolicyDecision(
+                    allowed=False,
+                    code=ErrorCode.SCOPE_DENIED,
+                    reason=f"Could not resolve hostname '{host}' to verify IP policy: {exc}",
+                    remediation="Verify DNS resolution or set allow_private_ips=True if intended.",
+                )
+            if not resolved_ips:
+                return PolicyDecision(
+                    allowed=False,
+                    code=ErrorCode.SCOPE_DENIED,
+                    reason=f"Hostname '{host}' resolved to no IP addresses.",
+                    remediation="Verify DNS resolution or target an explicit IP.",
+                )
+            for ip in resolved_ips:
+                if _is_non_public_ip(ip):
+                    return PolicyDecision(
+                        allowed=False,
+                        code=ErrorCode.SCOPE_DENIED,
+                        reason=(
+                            f"Hostname '{host}' resolved to non-public address '{ip}', "
+                            "which is blocked by allow_private_ips=False."
+                        ),
+                        remediation="Remove internal DNS record or enable allow_private_ips=True.",
+                    )
 
         if self.policy.allow_all:
             return PolicyDecision(allowed=True, reason=f"Target '{host}' allowed (allow_all).")

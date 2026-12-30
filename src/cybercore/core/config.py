@@ -21,6 +21,7 @@ class CyberCoreSettings(BaseSettings):
     default_timeout_seconds: int = Field(default=60, ge=1, le=3600)
     inline_output_chars: int = Field(default=4000, ge=256, le=32000)
     allow_all_targets: bool = False
+    allow_private_ips: bool = False
     allowed_hosts: list[str] = Field(default_factory=list)
     allowed_cidrs: list[str] = Field(default_factory=list)
     denied_hosts: list[str] = Field(default_factory=list)
@@ -41,6 +42,7 @@ class CyberCoreSettings(BaseSettings):
     def build_scope_policy(self) -> ScopePolicy:
         return ScopePolicy(
             allow_all=self.allow_all_targets,
+            allow_private_ips=self.allow_private_ips,
             allowed_hosts=list(self.allowed_hosts),
             allowed_cidrs=list(self.allowed_cidrs),
             denied_hosts=list(self.denied_hosts),

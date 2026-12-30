@@ -111,7 +111,7 @@ def run(
         bool, typer.Option("--allow-scope", help="Allow this target for the current invocation.")
     ] = False,
     approval_id: Annotated[str | None, typer.Option("--approval-id")] = None,
-    timeout: Annotated[int | None, typer.Option("--timeout")] = None,
+    timeout: Annotated[int | None, typer.Option("--timeout", min=1, max=3600)] = None,
     state_dir: Annotated[Path | None, typer.Option("--state-dir")] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:

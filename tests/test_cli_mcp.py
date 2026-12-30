@@ -47,6 +47,23 @@ def test_cli_approvals_decide_requires_explicit_flag(tmp_path: Path) -> None:
     assert "exactly one" in res_both.stderr.lower()
 
 
+def test_cli_run_rejects_unbounded_timeout(tmp_path: Path) -> None:
+    res = runner.invoke(
+        app,
+        [
+            "run",
+            "http_probe",
+            "--target",
+            "http://127.0.0.1/",
+            "--timeout",
+            "99999",
+            "--state-dir",
+            str(tmp_path),
+        ],
+    )
+    assert res.exit_code != 0
+
+
 def test_mcp_setup_merges_and_backs_up(tmp_path: Path) -> None:
     cfg_path = tmp_path / "claude_desktop_config.json"
     cfg_path.write_text(

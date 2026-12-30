@@ -21,7 +21,7 @@ def test_service_end_to_end_http_probe_and_scope(tmp_path: Path) -> None:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        settings = CyberCoreSettings(state_dir=tmp_path / "state")
+        settings = CyberCoreSettings(state_dir=tmp_path / "state", allow_private_ips=True)
         svc = CyberCoreService(settings=settings)
 
         # Unknown tool
@@ -65,6 +65,7 @@ def test_service_approval_binds_effective_timeout(tmp_path: Path) -> None:
     settings = CyberCoreSettings(
         state_dir=tmp_path / "state",
         allow_all_targets=True,
+        allow_private_ips=True,
     )
     from pydantic import BaseModel
 
@@ -134,3 +135,35 @@ def test_service_approval_binds_effective_timeout(tmp_path: Path) -> None:
     assert not replay.ok
     assert replay.error is not None
     assert replay.error.code == ErrorCode.APPROVAL_REQUIRED
+
+
+def test_settings_allow_private_ips_defaults_false_and_propagates(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    default_settings = CyberCoreSettings(state_dir=tmp_path / "s1")
+    assert default_settings.allow_private_ips is False
+    assert default_settings.build_scope_policy().allow_private_ips is False
+
+    monkeypatch.setenv("CYBERCORE_ALLOW_PRIVATE_IPS", "true")  # type: ignore[attr-defined]
+    opt_in = CyberCoreSettings(state_dir=tmp_path / "s2")
+    assert opt_in.allow_private_ips is True
+    assert opt_in.build_scope_policy().allow_private_ips is True
+
+
+def test_service_rejects_unbounded_timeout_override(tmp_path: Path) -> None:
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(
+            state_dir=tmp_path / "state",
+            allow_all_targets=True,
+            allow_private_ips=True,
+        )
+    )
+    too_low = svc.run_tool("http_probe", {"target": "http://127.0.0.1/"}, timeout_seconds=0)
+    assert not too_low.ok
+    assert too_low.error is not None
+    assert too_low.error.code == ErrorCode.INVALID_INPUT
+
+    too_high = svc.run_tool("http_probe", {"target": "http://127.0.0.1/"}, timeout_seconds=99999)
+    assert not too_high.ok
+    assert too_high.error is not None
+    assert too_high.error.code == ErrorCode.INVALID_INPUT

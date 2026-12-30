@@ -156,7 +156,21 @@ class CyberCoreService:
                     ),
                 )
 
-        timeout = timeout_seconds or self.settings.default_timeout_seconds
+        timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else self.settings.default_timeout_seconds
+        )
+        if timeout < 1 or timeout > 3600:
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=ErrorCode.INVALID_INPUT,
+                    message=f"timeout_seconds={timeout} is out of bounds (must be 1..3600).",
+                    remediation="Pass timeout_seconds between 1 and 3600.",
+                ),
+            )
         canonical_args = {
             "arguments": params.model_dump(mode="json"),
             "timeout_seconds": timeout,

@@ -35,13 +35,17 @@ def test_extract_host_variants() -> None:
 
 
 def test_cidr_target_cannot_bypass_single_host_or_narrow_cidr_scope() -> None:
-    single_host = PermissionEngine(ScopePolicy(allowed_hosts=["10.0.0.1"]))
+    single_host = PermissionEngine(ScopePolicy(allowed_hosts=["10.0.0.1"], allow_private_ips=True))
     assert single_host.evaluate(_manifest(), target="10.0.0.1").allowed
     assert not single_host.evaluate(_manifest(), target="10.0.0.1/8").allowed
     assert not single_host.evaluate(_manifest(), target="10.0.0.0/24").allowed
 
     subnet_policy = PermissionEngine(
-        ScopePolicy(allowed_cidrs=["10.0.0.0/24"], denied_hosts=["10.0.0.50"])
+        ScopePolicy(
+            allowed_cidrs=["10.0.0.0/24"],
+            denied_hosts=["10.0.0.50"],
+            allow_private_ips=True,
+        )
     )
     assert subnet_policy.evaluate(_manifest(), target="10.0.0.128/26").allowed
     assert not subnet_policy.evaluate(_manifest(), target="10.0.0.0/26").allowed
@@ -61,6 +65,7 @@ def test_scope_wildcard_and_cidr_and_deny_precedence() -> None:
         allowed_hosts=["*.example.com"],
         allowed_cidrs=["10.0.0.0/8"],
         denied_hosts=["prod.example.com"],
+        allow_private_ips=True,
     )
     engine = PermissionEngine(policy)
     assert engine.evaluate(_manifest(), target="https://api.example.com").allowed
@@ -83,6 +88,32 @@ def test_mixed_broad_cidr_cannot_bypass_private_ip_block() -> None:
     decision = engine.evaluate(_manifest(), target="128.0.0.0/1")
     assert not decision.allowed
     assert decision.code == ErrorCode.SCOPE_DENIED
+
+
+def test_ipv4_mapped_ipv6_blocked_when_private_ips_disallowed() -> None:
+    policy = ScopePolicy(allow_all=True, allow_private_ips=False)
+    engine = PermissionEngine(policy)
+    assert not engine.evaluate(_manifest(), target="::ffff:127.0.0.1").allowed
+    assert not engine.evaluate(_manifest(), target="::ffff:192.168.1.1").allowed
+    assert not engine.evaluate(_manifest(), target="::ffff:10.0.0.0/104").allowed
+
+
+def test_allowlisted_hostname_resolving_to_private_ip_is_blocked(monkeypatch: object) -> None:
+    import ipaddress
+
+    from cybercore.policy import engine as policy_engine
+
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        policy_engine,
+        "resolve_host_ips",
+        lambda host: [ipaddress.IPv4Address("127.0.0.1")],
+    )
+    policy = ScopePolicy(allowed_hosts=["rebind.example.com"], allow_private_ips=False)
+    engine = PermissionEngine(policy)
+    decision = engine.evaluate(_manifest(), target="https://rebind.example.com/")
+    assert not decision.allowed
+    assert decision.code == ErrorCode.SCOPE_DENIED
+    assert "non-public" in decision.reason
 
 
 def test_approval_store_concurrent_consume_allows_exactly_one_winner(tmp_path: Path) -> None:
@@ -133,7 +164,8 @@ def test_expired_approval_ticket_fails_closed(tmp_path: Path) -> None:
     assert fetched is not None
     assert fetched.status == ApprovalStatus.EXPIRED
     engine = PermissionEngine(
-        ScopePolicy(allow_all=True, max_auto_risk=RiskLevel.ACTIVE_RECON), store
+        ScopePolicy(allow_all=True, allow_private_ips=True, max_auto_risk=RiskLevel.ACTIVE_RECON),
+        store,
     )
     dec = engine.evaluate(
         _manifest(RiskLevel.INTRUSIVE),
@@ -154,8 +186,10 @@ def test_unsafe_argument_rejected() -> None:
 
 def test_risk_blocking_and_approval_ticket_flow(tmp_path: Path) -> None:
     store = ApprovalStore(tmp_path / "approvals.db")
+    # Use an IP literal so these approval-flow tests don't depend on live DNS.
     policy = ScopePolicy(
         allow_all=True,
+        allow_private_ips=True,
         max_auto_risk=RiskLevel.ACTIVE_RECON,
         blocked_risks=[RiskLevel.EXPLOIT],
     )
