@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -59,7 +60,14 @@ class NucleiInput(BaseModel):
         cleaned: list[str] = []
         for tpl in value:
             item = tpl.strip()
-            if not item or ".." in item or item.startswith(("/", "\\", "-")):
+            if (
+                not item
+                or ".." in item
+                or item.startswith(("/", "\\", "-"))
+                or bool(re.match(r"^[a-zA-Z]:", item))
+                or PureWindowsPath(item).is_absolute()
+                or PurePosixPath(item).is_absolute()
+            ):
                 raise ValueError(f"Unsafe or invalid Nuclei template selector: {tpl!r}")
             cleaned.append(item)
         return cleaned

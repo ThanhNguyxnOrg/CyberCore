@@ -178,6 +178,28 @@ class TrivyAdapter(ToolAdapter):
                             },
                         )
                     )
+                for secret in res_item.get("Secrets") or []:
+                    if not isinstance(secret, dict):
+                        continue
+                    rule_id = str(secret.get("RuleID") or "unknown")
+                    raw_sev = str(secret.get("Severity") or "high").lower()
+                    # Redact raw secret values so matched credentials never enter evidence/SARIF.
+                    findings.append(
+                        Finding(
+                            rule_id=f"trivy.secret.{rule_id}",
+                            title=str(secret.get("Title") or f"Secret detected: {rule_id}"),
+                            severity=_SEVERITY_MAP.get(raw_sev, Severity.HIGH),
+                            target=res_target,
+                            description=f"Potential secret detected ({rule_id}); value redacted.",
+                            evidence={
+                                "rule_id": rule_id,
+                                "category": secret.get("Category"),
+                                "start_line": secret.get("StartLine"),
+                                "end_line": secret.get("EndLine"),
+                                "match_redacted": True,
+                            },
+                        )
+                    )
 
         limitations = [
             "Registry credentials are never passed on CLI argv; "

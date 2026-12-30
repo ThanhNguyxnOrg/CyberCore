@@ -140,6 +140,123 @@ class WorkflowRunner:
                 )
                 continue
 
+            # Expand optional for_each list while preserving full policy checks per item.
+            if step.for_each is not None:
+                try:
+                    raw_items = render_value(step.for_each, context)
+                except KeyError as exc:
+                    failed += 1
+                    if not step.continue_on_error:
+                        has_failure = True
+                    results.append(
+                        StepResult(
+                            step_id=step.id,
+                            tool=step.tool,
+                            status=StepStatus.FAILED,
+                            error_code=ErrorCode.INVALID_INPUT.value,
+                            error_message=str(exc),
+                        )
+                    )
+                    continue
+                if not isinstance(raw_items, list):
+                    failed += 1
+                    if not step.continue_on_error:
+                        has_failure = True
+                    results.append(
+                        StepResult(
+                            step_id=step.id,
+                            tool=step.tool,
+                            status=StepStatus.FAILED,
+                            error_code=ErrorCode.INVALID_INPUT.value,
+                            error_message=(
+                                f"for_each expression '{step.for_each}' must resolve to a list."
+                            ),
+                        )
+                    )
+                    continue
+                if not raw_items:
+                    skipped += 1
+                    results.append(
+                        StepResult(
+                            step_id=step.id,
+                            tool=step.tool,
+                            status=StepStatus.SKIPPED,
+                            summary="Skipped (for_each resolved to empty list).",
+                        )
+                    )
+                    continue
+                for idx, item in enumerate(raw_items):
+                    item_ctx = {**context, "item": item}
+                    item_step_id = f"{step.id}[{idx}]"
+                    try:
+                        rendered_item_args = render_value(step.arguments, item_ctx)
+                    except KeyError as exc:
+                        failed += 1
+                        if not step.continue_on_error:
+                            has_failure = True
+                        results.append(
+                            StepResult(
+                                step_id=item_step_id,
+                                tool=step.tool,
+                                status=StepStatus.FAILED,
+                                error_code=ErrorCode.INVALID_INPUT.value,
+                                error_message=str(exc),
+                            )
+                        )
+                        continue
+                    resp = self._service.run_tool(
+                        step.tool,
+                        arguments=rendered_item_args,
+                        allow_scope=allow_scope,
+                        timeout_seconds=step.timeout_seconds,
+                    )
+                    if resp.evidence_id:
+                        evidence_ids.append(resp.evidence_id)
+                    if resp.ok:
+                        completed += 1
+                        results.append(
+                            StepResult(
+                                step_id=item_step_id,
+                                tool=step.tool,
+                                status=StepStatus.OK,
+                                evidence_id=resp.evidence_id,
+                                summary=resp.summary,
+                                data=resp.data,
+                                findings_count=len(resp.findings),
+                            )
+                        )
+                    else:
+                        err_code = (
+                            resp.error.code.value
+                            if resp.error
+                            else ErrorCode.EXECUTION_FAILED.value
+                        )
+                        err_msg = resp.error.message if resp.error else "Step execution failed."
+                        is_blocked = err_code in _POLICY_BLOCK_CODES
+                        if is_blocked:
+                            blocked += 1
+                            status = StepStatus.BLOCKED
+                        else:
+                            failed += 1
+                            status = StepStatus.FAILED
+                        if not step.continue_on_error:
+                            has_failure = True
+                        results.append(
+                            StepResult(
+                                step_id=item_step_id,
+                                tool=step.tool,
+                                status=status,
+                                evidence_id=resp.evidence_id,
+                                approval_id=resp.approval_id,
+                                summary=resp.summary,
+                                data=resp.data,
+                                findings_count=len(resp.findings),
+                                error_code=err_code,
+                                error_message=err_msg,
+                            )
+                        )
+                continue
+
             try:
                 rendered_args = render_value(step.arguments, context)
             except KeyError as exc:

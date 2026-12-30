@@ -28,6 +28,7 @@ class WorkflowStep(BaseModel):
     id: str
     tool: str
     arguments: dict[str, Any] = Field(default_factory=dict)
+    for_each: str | None = None
     when: Literal["always", "on_success", "on_failure"] = "on_success"
     continue_on_error: bool = False
     timeout_seconds: int | None = Field(default=None, ge=1, le=3600)

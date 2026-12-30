@@ -50,3 +50,6 @@ jobs:
           test "$(docker run $FLAGS "$IMAGE" id -u)" = "65532"
           docker run $FLAGS "$IMAGE" nmap --version
           docker run $FLAGS "$IMAGE" httpx -version 2>&1 | grep -iE "projectdiscovery|current version"
+          docker run $FLAGS "$IMAGE" subfinder -version 2>&1 | grep -iE "projectdiscovery|current version"
+          docker run $FLAGS "$IMAGE" nuclei -version 2>&1 | grep -iE "projectdiscovery|nuclei engine version|current version"
+          docker run $FLAGS "$IMAGE" trivy --version

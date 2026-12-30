@@ -74,6 +74,12 @@ def test_nuclei_validation_sarif_and_config_bound_approval(
     with pytest.raises(ValidationError):
         NucleiInput(target="https://example.com", templates=["../evil.yaml"])
     with pytest.raises(ValidationError):
+        NucleiInput(target="https://example.com", templates=[r"C:\evil\tpl.yaml"])
+    with pytest.raises(ValidationError):
+        NucleiInput(target="https://example.com", templates=["C:/evil/tpl.yaml"])
+    with pytest.raises(ValidationError):
+        NucleiInput(target="https://example.com", templates=[r"\\server\share\tpl.yaml"])
+    with pytest.raises(ValidationError):
         NucleiInput(target="https://example.com", tags=["bad tag!"])
 
     adapter = NucleiAdapter()
@@ -149,6 +155,43 @@ def test_nuclei_validation_sarif_and_config_bound_approval(
     assert replay.error.code == ErrorCode.APPROVAL_REQUIRED
 
 
+def test_nuclei_approval_invalidated_when_template_file_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tpl_file = tmp_path / "check.yaml"
+    tpl_file.write_text("id: check-v1\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    adapter = NucleiAdapter()
+    monkeypatch.setattr(
+        adapter,
+        "probe",
+        lambda backend: ProbeResult(tool="nuclei", available=True, binary_path="nuclei"),
+    )
+    reg = ToolRegistry()
+    reg.register(adapter)
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(
+            state_dir=tmp_path / "state",
+            allow_all_targets=True,
+            allow_private_ips=True,
+        ),
+        registry=reg,
+        backend=_FakeBackend(""),
+    )
+    args = {"target": "https://example.com", "templates": ["check.yaml"]}
+    first = svc.run_tool("nuclei", args)
+    assert first.approval_id is not None
+    assert svc.decide_approval(first.approval_id, approve=True) is not None
+
+    # Mutate template content after human approval.
+    tpl_file.write_text("id: check-evil\n", encoding="utf-8")
+    tampered = svc.run_tool("nuclei", args, approval_id=first.approval_id)
+    assert not tampered.ok
+    assert tampered.error is not None
+    assert tampered.error.code == ErrorCode.APPROVAL_REQUIRED
+
+
 def test_trivy_parsing_and_allowed_paths_enforcement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -182,6 +225,17 @@ def test_trivy_parsing_and_allowed_paths_enforcement(
                             "Status": "FAIL",
                         }
                     ],
+                    "Secrets": [
+                        {
+                            "RuleID": "aws-access-key-id",
+                            "Category": "AWS",
+                            "Severity": "CRITICAL",
+                            "Title": "AWS Access Key ID",
+                            "StartLine": 3,
+                            "EndLine": 3,
+                            "Match": "AKIAIOSFODNN7EXAMPLE",
+                        }
+                    ],
                 }
             ]
         }
@@ -198,7 +252,11 @@ def test_trivy_parsing_and_allowed_paths_enforcement(
         settings=CyberCoreSettings(state_dir=tmp_path / "state"),
         registry=reg,
         backend=_FakeBackend(sample_json),
-        policy=ScopePolicy(allowed_paths=[str(allowed_dir)]),
+        policy=ScopePolicy(
+            allowed_paths=[str(allowed_dir)],
+            allowed_hosts=["ghcr.io"],
+            allow_private_ips=True,
+        ),
     )
 
     denied = svc.run_tool("trivy", {"target": str(outside_dir), "scan_type": "fs"})
@@ -206,11 +264,25 @@ def test_trivy_parsing_and_allowed_paths_enforcement(
     assert denied.error is not None
     assert denied.error.code == ErrorCode.SCOPE_DENIED
 
+    denied_img = svc.run_tool(
+        "trivy", {"target": "evil.registry.example/app:1", "scan_type": "image"}
+    )
+    assert not denied_img.ok
+    assert denied_img.error is not None
+    assert denied_img.error.code == ErrorCode.SCOPE_DENIED
+
+    allowed_img = svc.run_tool("trivy", {"target": "ghcr.io/org/app:1", "scan_type": "image"})
+    assert allowed_img.ok
+
     allowed = svc.run_tool("trivy", {"target": str(allowed_dir), "scan_type": "fs"})
     assert allowed.ok
-    assert len(allowed.findings) == 2
+    assert len(allowed.findings) == 3
     assert allowed.findings[0].severity.value == "critical"
     assert allowed.findings[1].rule_id == "trivy.misconfig.DS002"
+    secret_finding = allowed.findings[2]
+    assert secret_finding.rule_id == "trivy.secret.aws-access-key-id"
+    assert secret_finding.evidence.get("match_redacted") is True
+    assert "AKIAIOSFODNN7EXAMPLE" not in json.dumps(secret_finding.model_dump(mode="json"))
 
 
 def test_subdomain_enum_workflow_rechecks_scope_before_pd_httpx(
@@ -239,17 +311,23 @@ def test_subdomain_enum_workflow_rechecks_scope_before_pd_httpx(
     reg.register(subfinder)
     reg.register(httpx_adapter)
 
-    # Subfinder returns an out-of-scope host; pd_httpx MUST be blocked by ScopePolicy.
+    # Subfinder returns two hosts: one in-scope, one out-of-scope; BOTH must be evaluated.
     svc = CyberCoreService(
         settings=CyberCoreSettings(state_dir=tmp_path / "state"),
         registry=reg,
-        backend=_FakeBackend('{"host":"evil.other.org","source":"crtsh"}\n'),
-        policy=ScopePolicy(allowed_hosts=["example.com"], allow_private_ips=True),
+        backend=_FakeBackend(
+            '{"host":"evil.other.org","source":"crtsh"}\n'
+            '{"host":"api.example.com","source":"crtsh"}\n'
+        ),
+        policy=ScopePolicy(
+            allowed_hosts=["example.com", "api.example.com"], allow_private_ips=True
+        ),
     )
     res = svc.run_workflow("subdomain_enum", inputs={"target": "example.com"})
     assert res is not None
     assert not res.ok
     by_id = {s.step_id: s for s in res.steps}
     assert by_id["discover"].status == StepStatus.OK
-    assert by_id["probe_discovered"].status == StepStatus.BLOCKED
-    assert by_id["probe_discovered"].error_code == ErrorCode.SCOPE_DENIED.value
+    assert by_id["probe_discovered[0]"].status == StepStatus.BLOCKED
+    assert by_id["probe_discovered[0]"].error_code == ErrorCode.SCOPE_DENIED.value
+    assert by_id["probe_discovered[1]"].status == StepStatus.OK

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import platform
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,37 @@ from cybercore.runtime.docker import DockerSandboxBackend, SandboxConfig
 from cybercore.runtime.local import ExecutionBackend, LocalProcessBackend
 from cybercore.workflows.engine import WorkflowRegistry, WorkflowRunner
 from cybercore.workflows.models import WorkflowDefinition, WorkflowRunResult
+
+
+def _extract_image_registry_host(image_ref: str) -> str:
+    """Extract registry hostname from an image reference, defaulting to Docker Hub."""
+    ref = image_ref.strip().split("@", 1)[0]
+    first_segment = ref.split("/", 1)[0]
+    if "/" in ref and (
+        "." in first_segment or ":" in first_segment or first_segment == "localhost"
+    ):
+        return first_segment
+    return "index.docker.io"
+
+
+def _hash_local_nuclei_templates(templates: list[str] | None) -> dict[str, str]:
+    """Compute SHA-256 digests for local Nuclei template files/directories when present."""
+    digests: dict[str, str] = {}
+    if not templates:
+        return digests
+    for tpl in templates:
+        path = Path(tpl)
+        if not path.exists():
+            continue
+        if path.is_file():
+            digests[tpl] = hashlib.sha256(path.read_bytes()).hexdigest()
+        elif path.is_dir():
+            h = hashlib.sha256()
+            for child in sorted(p for p in path.rglob("*") if p.is_file()):
+                h.update(child.relative_to(path).as_posix().encode("utf-8"))
+                h.update(child.read_bytes())
+            digests[tpl] = h.hexdigest()
+    return digests
 
 
 class CyberCoreService:
@@ -221,10 +253,14 @@ class CyberCoreService:
                     remediation="Pass timeout_seconds between 1 and 3600.",
                 ),
             )
-        canonical_args = {
+        canonical_args: dict[str, Any] = {
             "arguments": params.model_dump(mode="json"),
             "timeout_seconds": timeout,
         }
+        if name == "nuclei":
+            template_digests = _hash_local_nuclei_templates(getattr(params, "templates", None))
+            if template_digests:
+                canonical_args["template_digests"] = template_digests
         if name == "trivy" and getattr(params, "scan_type", None) == "fs":
             raw_target = str(getattr(params, "target", ""))
             resolved_target = Path(raw_target).resolve()
@@ -247,6 +283,27 @@ class CyberCoreService:
                             f"Filesystem path '{raw_target}' is outside authorized allowed_paths."
                         ),
                         remediation="Configure CYBERCORE_ALLOWED_PATHS or scan within cwd.",
+                    ),
+                )
+
+        if name == "trivy" and getattr(params, "scan_type", None) == "image":
+            registry_host = _extract_image_registry_host(str(getattr(params, "target", "")))
+            registry_decision = engine.evaluate(
+                adapter.manifest.model_copy(update={"requires_target": True}),
+                target=registry_host,
+                arguments=command[1:] if len(command) > 1 else None,
+            )
+            if not registry_decision.allowed:
+                return ToolRunResponse(
+                    ok=False,
+                    tool=name,
+                    error=ToolError(
+                        code=registry_decision.code or ErrorCode.SCOPE_DENIED,
+                        message=(
+                            f"Container registry host '{registry_host}' denied by ScopePolicy: "
+                            f"{registry_decision.reason}"
+                        ),
+                        remediation=registry_decision.remediation,
                     ),
                 )
 
