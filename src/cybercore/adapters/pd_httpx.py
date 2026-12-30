@@ -24,7 +24,10 @@ class PdHttpxInput(BaseModel):
     target: str = Field(description="Target hostname or URL to probe.")
     title: bool = Field(default=True, description="Include HTML page title.")
     tech_detect: bool = Field(default=True, description="Enable technology fingerprinting.")
-    follow_redirects: bool = Field(default=True)
+    follow_redirects: bool = Field(
+        default=False,
+        description="Disabled by default so external redirects cannot bypass ScopePolicy.",
+    )
     timeout_seconds: int = Field(default=10, ge=1, le=60)
 
 

@@ -222,14 +222,21 @@ def approvals_list(
 @approval_app.command("decide")
 def approvals_decide(
     approval_id: str,
-    approve: Annotated[bool, typer.Option("--approve/--deny")] = True,
+    approve: Annotated[bool, typer.Option("--approve", help="Approve the ticket.")] = False,
+    deny: Annotated[bool, typer.Option("--deny", help="Deny the ticket.")] = False,
     state_dir: Annotated[Path | None, typer.Option("--state-dir")] = None,
 ) -> None:
-    """Approve or deny a pending ticket."""
+    """Explicitly approve or deny a pending ticket."""
+    if approve == deny:
+        typer.echo("Specify exactly one of --approve or --deny.", err=True)
+        raise typer.Exit(code=1)
     svc = _make_service(state_dir)
     ticket = svc.decide_approval(approval_id, approve=approve)
     if ticket is None:
-        typer.echo(f"Approval ticket '{approval_id}' not found.", err=True)
+        typer.echo(
+            f"Pending approval ticket '{approval_id}' not found or already decided.",
+            err=True,
+        )
         raise typer.Exit(code=1)
     _emit_json(ticket.model_dump(mode="json"))
 

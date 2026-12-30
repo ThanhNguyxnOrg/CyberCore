@@ -115,6 +115,8 @@ def test_pd_httpx_rejects_python_httpx_and_parses_jsonl(monkeypatch: object) -> 
     assert pd_probe.available
 
     params = PdHttpxInput(target="https://example.com")
+    assert params.follow_redirects is False
+    assert "-follow-redirects" not in adapter.build_command(params, binary_path="httpx")
     jsonl = (
         '{"url":"https://example.com","status_code":200,"title":"Example","tech":["Cloudflare"]}\n'
     )

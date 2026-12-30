@@ -130,10 +130,11 @@ class ApprovalStatus(StrEnum):
     PENDING = "pending"
     APPROVED = "approved"
     DENIED = "denied"
+    CONSUMED = "consumed"
 
 
 class ApprovalRequest(BaseModel):
-    """Persisted approval ticket for actions exceeding auto-run risk tier."""
+    """Persisted single-use approval ticket bound to exact tool, target, and arguments."""
 
     id: str = Field(default_factory=lambda: uuid4().hex[:12])
     created_at: datetime = Field(default_factory=utc_now)
@@ -141,9 +142,11 @@ class ApprovalRequest(BaseModel):
     target: str | None = None
     risk_level: RiskLevel
     arguments: dict[str, Any] = Field(default_factory=dict)
+    arguments_sha256: str = ""
     reason: str
     status: ApprovalStatus = ApprovalStatus.PENDING
     decided_at: datetime | None = None
+    consumed_at: datetime | None = None
 
 
 class ExecutionResult(BaseModel):

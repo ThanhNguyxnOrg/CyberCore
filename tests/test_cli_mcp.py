@@ -34,6 +34,19 @@ def test_cli_mcp_refuses_non_loopback_host() -> None:
     assert "loopback" in res.stderr.lower()
 
 
+def test_cli_approvals_decide_requires_explicit_flag(tmp_path: Path) -> None:
+    res_none = runner.invoke(app, ["approvals", "decide", "abc123", "--state-dir", str(tmp_path)])
+    assert res_none.exit_code == 1
+    assert "exactly one" in res_none.stderr.lower()
+
+    res_both = runner.invoke(
+        app,
+        ["approvals", "decide", "abc123", "--approve", "--deny", "--state-dir", str(tmp_path)],
+    )
+    assert res_both.exit_code == 1
+    assert "exactly one" in res_both.stderr.lower()
+
+
 def test_mcp_setup_merges_and_backs_up(tmp_path: Path) -> None:
     cfg_path = tmp_path / "claude_desktop_config.json"
     cfg_path.write_text(

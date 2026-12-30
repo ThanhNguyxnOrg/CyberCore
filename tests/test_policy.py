@@ -21,9 +21,25 @@ def test_extract_host_variants() -> None:
     assert extract_host("127.0.0.1:8080") == "127.0.0.1"
     assert extract_host("[::1]:8080") == "::1"
     assert extract_host("api.example.org.") == "api.example.org"
+    assert extract_host("10.0.0.1/8") is None
     assert extract_host("-list") is None
     assert extract_host("--config=/etc/passwd") is None
     assert extract_host("") is None
+
+
+def test_cidr_target_cannot_bypass_single_host_or_narrow_cidr_scope() -> None:
+    single_host = PermissionEngine(ScopePolicy(allowed_hosts=["10.0.0.1"]))
+    assert single_host.evaluate(_manifest(), target="10.0.0.1").allowed
+    assert not single_host.evaluate(_manifest(), target="10.0.0.1/8").allowed
+    assert not single_host.evaluate(_manifest(), target="10.0.0.0/24").allowed
+
+    subnet_policy = PermissionEngine(
+        ScopePolicy(allowed_cidrs=["10.0.0.0/24"], denied_hosts=["10.0.0.50"])
+    )
+    assert subnet_policy.evaluate(_manifest(), target="10.0.0.128/26").allowed
+    assert not subnet_policy.evaluate(_manifest(), target="10.0.0.0/26").allowed
+    assert not subnet_policy.evaluate(_manifest(), target="10.0.0.0/23").allowed
+    assert not subnet_policy.evaluate(_manifest(), target="10.0.0.0/24").allowed
 
 
 def test_scope_default_denies_unknown_target() -> None:
@@ -79,18 +95,51 @@ def test_risk_blocking_and_approval_ticket_flow(tmp_path: Path) -> None:
     assert not pending_dec.allowed
     assert pending_dec.requires_approval
 
+    approved_args = {"target": "example.com", "ports": "80"}
+    tampered_args = {"target": "example.com", "ports": "1-65535"}
     ticket = store.create(
         tool=intrusive_manifest.name,
         target="example.com",
         risk_level=RiskLevel.INTRUSIVE,
-        arguments={},
+        arguments=approved_args,
         reason=pending_dec.reason,
     )
     assert not engine.evaluate(
-        intrusive_manifest, target="example.com", approval_id=ticket.id
+        intrusive_manifest,
+        target="example.com",
+        canonical_arguments=approved_args,
+        approval_id=ticket.id,
     ).allowed
-    store.decide(ticket.id, approve=True)
-    assert engine.evaluate(intrusive_manifest, target="example.com", approval_id=ticket.id).allowed
+    assert store.decide(ticket.id, approve=True) is not None
+    # Cannot re-decide an already decided ticket.
+    assert store.decide(ticket.id, approve=False) is None
+    # Tampered arguments must be rejected.
     assert not engine.evaluate(
-        intrusive_manifest, target="other.com", approval_id=ticket.id
+        intrusive_manifest,
+        target="example.com",
+        canonical_arguments=tampered_args,
+        approval_id=ticket.id,
+    ).allowed
+    # Exact canonical arguments match.
+    assert engine.evaluate(
+        intrusive_manifest,
+        target="example.com",
+        canonical_arguments=approved_args,
+        approval_id=ticket.id,
+    ).allowed
+    # Other target rejected.
+    assert not engine.evaluate(
+        intrusive_manifest,
+        target="other.com",
+        canonical_arguments=approved_args,
+        approval_id=ticket.id,
+    ).allowed
+    # Consumed ticket cannot be replayed.
+    assert store.consume(ticket.id) is not None
+    assert store.consume(ticket.id) is None
+    assert not engine.evaluate(
+        intrusive_manifest,
+        target="example.com",
+        canonical_arguments=approved_args,
+        approval_id=ticket.id,
     ).allowed

@@ -156,10 +156,31 @@ class CyberCoreService:
                     ),
                 )
 
+        canonical_args = params.model_dump(mode="json")
+        # External redirect following cannot be re-checked against ScopePolicy per hop.
+        if (
+            not active_policy.allow_all
+            and getattr(params, "follow_redirects", False) is True
+            and adapter.manifest.binary is not None
+        ):
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=ErrorCode.SCOPE_DENIED,
+                    message=(
+                        f"Tool '{name}' cannot use follow_redirects=True under scoped policy "
+                        "because redirect hops cannot be verified against ScopePolicy."
+                    ),
+                    remediation="Set follow_redirects=False or explicitly authorize allow_scope.",
+                ),
+            )
+
         decision = engine.evaluate(
             adapter.manifest,
             target=target,
             arguments=command[1:] if len(command) > 1 else None,
+            canonical_arguments=canonical_args,
             approval_id=approval_id,
         )
         if not decision.allowed:
@@ -169,7 +190,7 @@ class CyberCoreService:
                     tool=name,
                     target=target,
                     risk_level=adapter.manifest.risk_level,
-                    arguments=params.model_dump(mode="json"),
+                    arguments=canonical_args,
                     reason=decision.reason,
                 )
                 created_approval_id = ticket.id
@@ -183,6 +204,19 @@ class CyberCoreService:
                     remediation=decision.remediation,
                 ),
             )
+
+        if approval_id:
+            consumed = self.approvals.consume(approval_id)
+            if consumed is None:
+                return ToolRunResponse(
+                    ok=False,
+                    tool=name,
+                    error=ToolError(
+                        code=ErrorCode.APPROVAL_REQUIRED,
+                        message=f"Approval ticket '{approval_id}' was already consumed or invalid.",
+                        remediation="Request and approve a fresh ticket for this execution.",
+                    ),
+                )
 
         timeout = timeout_seconds or self.settings.default_timeout_seconds
         in_process = adapter.execute_in_process(params)
