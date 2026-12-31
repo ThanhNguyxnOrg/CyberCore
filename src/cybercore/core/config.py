@@ -28,6 +28,7 @@ class CyberCoreSettings(BaseSettings):
     allowed_paths: list[str] = Field(default_factory=list)
     denied_hosts: list[str] = Field(default_factory=list)
     max_auto_risk: RiskLevel = RiskLevel.ACTIVE_RECON
+    privacy_mode: Literal["off", "tokenize"] = "off"
     backend: Literal["local", "docker"] = "local"
     docker_image: str = "ghcr.io/thanhnguyxnorg/cybercore-worker:0.1.0"
     docker_network_mode: Literal["none", "internal_proxy"] = "none"

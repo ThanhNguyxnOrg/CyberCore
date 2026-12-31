@@ -6,6 +6,7 @@ import hashlib
 import platform
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from pydantic import ValidationError
 
 from cybercore import __version__
 from cybercore.adapters import register_default_adapters
+from cybercore.adapters.gitleaks import redact_gitleaks_secrets
 from cybercore.adapters.trivy import redact_trivy_secrets
 from cybercore.core.config import CyberCoreSettings
 from cybercore.core.registry import ToolRegistry
@@ -21,6 +23,7 @@ from cybercore.domain.models import (
     ApprovalStatus,
     ErrorCode,
     EvidenceRecord,
+    Finding,
     ProbeResult,
     Provenance,
     ScopePolicy,
@@ -30,6 +33,7 @@ from cybercore.domain.models import (
 )
 from cybercore.evidence.store import EvidenceStore, OutputStore, export_sarif
 from cybercore.policy.engine import ApprovalStore, PermissionEngine, canonical_args_sha256
+from cybercore.policy.privacy import PrivacyVault
 from cybercore.runtime.docker import DockerSandboxBackend, SandboxConfig
 from cybercore.runtime.local import ExecutionBackend, LocalProcessBackend
 from cybercore.workflows.engine import WorkflowRegistry, WorkflowRunner
@@ -186,6 +190,8 @@ class CyberCoreService:
         self.evidence = EvidenceStore(self.settings.evidence_path)
         self.policy = policy or self.settings.build_scope_policy()
         self.permissions = PermissionEngine(self.policy, self.approvals)
+        self.privacy = PrivacyVault(session_prefix=self.settings.session_id)
+        self._internal = threading.local()
         if registry is None:
             self.registry = ToolRegistry()
             register_default_adapters(self.registry)
@@ -251,8 +257,7 @@ class CyberCoreService:
         try:
             params = adapter.input_model.model_validate(arguments or {})
         except ValidationError as exc:
-            return ToolRunResponse(
-                ok=False,
+            return self._safe_error_response(
                 tool=name,
                 error=ToolError(
                     code=ErrorCode.INVALID_INPUT,
@@ -315,6 +320,19 @@ class CyberCoreService:
                         "downloads are disabled."
                     ),
                     remediation="Run trivy image with CYBERCORE_BACKEND=local.",
+                ),
+            )
+        if is_docker and name == "gitleaks":
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=ErrorCode.RISK_DENIED,
+                    message=(
+                        "Gitleaks scans cannot run automatically in DockerSandboxBackend "
+                        "because host repository paths are not bind-mounted into the worker."
+                    ),
+                    remediation="Run gitleaks with CYBERCORE_BACKEND=local.",
                 ),
             )
         if is_docker and name == "nuclei":
@@ -409,7 +427,7 @@ class CyberCoreService:
                     ),
                 )
             canonical_args["template_digests"] = template_digests
-        if name == "trivy" and getattr(params, "scan_type", None) == "fs":
+        if (name == "trivy" and getattr(params, "scan_type", None) == "fs") or name == "gitleaks":
             raw_target = str(getattr(params, "target", ""))
             resolved_target = Path(raw_target).resolve()
             allowed_roots = (
@@ -422,8 +440,7 @@ class CyberCoreService:
                 for root in allowed_roots
             )
             if not active_policy.allow_all and not in_allowed_root:
-                return ToolRunResponse(
-                    ok=False,
+                return self._safe_error_response(
                     tool=name,
                     error=ToolError(
                         code=ErrorCode.SCOPE_DENIED,
@@ -431,6 +448,23 @@ class CyberCoreService:
                             f"Filesystem path '{raw_target}' is outside authorized allowed_paths."
                         ),
                         remediation="Configure CYBERCORE_ALLOWED_PATHS or scan within cwd.",
+                    ),
+                )
+            if (
+                name == "gitleaks"
+                and not getattr(params, "no_git", True)
+                and not (resolved_target / ".git").exists()
+            ):
+                return self._safe_error_response(
+                    tool=name,
+                    error=ToolError(
+                        code=ErrorCode.SCOPE_DENIED,
+                        message=(
+                            "Gitleaks git-history mode (no_git=False) requires scanning the "
+                            "repository root containing .git to avoid reading history outside "
+                            "allowed_paths."
+                        ),
+                        remediation="Set no_git=True or target the repository root.",
                     ),
                 )
 
@@ -442,8 +476,7 @@ class CyberCoreService:
                 arguments=command[1:] if len(command) > 1 else None,
             )
             if not registry_decision.allowed:
-                return ToolRunResponse(
-                    ok=False,
+                return self._safe_error_response(
                     tool=name,
                     error=ToolError(
                         code=registry_decision.code or ErrorCode.SCOPE_DENIED,
@@ -492,8 +525,7 @@ class CyberCoreService:
                     reason=decision.reason,
                 )
                 created_approval_id = ticket.id
-            return ToolRunResponse(
-                ok=False,
+            return self._safe_error_response(
                 tool=name,
                 approval_id=created_approval_id,
                 error=ToolError(
@@ -562,26 +594,46 @@ class CyberCoreService:
             else:
                 exec_result = self.backend.execute(command, timeout_seconds=timeout)
 
-        persisted_stdout = (
-            redact_trivy_secrets(exec_result.stdout) if name == "trivy" else exec_result.stdout
-        )
+        if name == "trivy":
+            persisted_stdout = redact_trivy_secrets(exec_result.stdout)
+        elif name == "gitleaks":
+            persisted_stdout = redact_gitleaks_secrets(exec_result.stdout)
+        else:
+            persisted_stdout = exec_result.stdout
+        persisted_stderr = exec_result.stderr
+        if self.settings.privacy_mode == "tokenize":
+            persisted_stdout = self.privacy.tokenize_text(persisted_stdout)
+            persisted_stderr = self.privacy.tokenize_text(persisted_stderr)
         stdout_meta = self.outputs.put(persisted_stdout, suffix="out.txt")
         stderr_meta = (
-            self.outputs.put(exec_result.stderr, suffix="err.txt") if exec_result.stderr else None
+            self.outputs.put(persisted_stderr, suffix="err.txt") if persisted_stderr else None
         )
         truncated = len(exec_result.stdout) > self.settings.inline_output_chars
 
         if exec_result.timed_out:
+            timeout_target = target
+            timeout_args = params.model_dump(mode="json")
+            timeout_summary = f"{name} timed out after {timeout}s"
+            timeout_limitations = [f"Timed out after {timeout} seconds."]
+            if self.settings.privacy_mode == "tokenize":
+                timeout_target = (
+                    self.privacy.tokenize_text(timeout_target)
+                    if timeout_target is not None
+                    else None
+                )
+                timeout_args = self.privacy.tokenize_value(timeout_args)
+                timeout_summary = self.privacy.tokenize_text(timeout_summary)
+                timeout_limitations = [self.privacy.tokenize_text(x) for x in timeout_limitations]
             rec = self.evidence.append(
                 EvidenceRecord(
                     session_id=self.settings.session_id,
                     tool=name,
                     tool_version=probe.version or adapter.manifest.version,
-                    target=target,
+                    target=timeout_target,
                     risk_level=adapter.manifest.risk_level,
                     provenance=Provenance.OBSERVATION,
-                    summary=f"{name} timed out after {timeout}s",
-                    arguments=params.model_dump(mode="json"),
+                    summary=timeout_summary,
+                    arguments=timeout_args,
                     exit_code=exec_result.exit_code,
                     duration_ms=exec_result.duration_ms,
                     stdout_ref=stdout_meta.ref,
@@ -591,7 +643,7 @@ class CyberCoreService:
                     stdout_bytes=stdout_meta.byte_length,
                     stderr_bytes=stderr_meta.byte_length if stderr_meta else 0,
                     truncated=truncated,
-                    limitations=[f"Timed out after {timeout} seconds."],
+                    limitations=timeout_limitations,
                 )
             )
             return ToolRunResponse(
@@ -601,6 +653,7 @@ class CyberCoreService:
                 stdout_ref=stdout_meta.ref,
                 stderr_ref=stderr_meta.ref if stderr_meta else None,
                 truncated=truncated,
+                limitations=timeout_limitations,
                 error=ToolError(
                     code=ErrorCode.EXECUTION_TIMEOUT,
                     message=f"Tool '{name}' timed out after {timeout} seconds.",
@@ -609,16 +662,33 @@ class CyberCoreService:
             )
 
         parsed = adapter.parse_output(exec_result, params)
+        # Preserve raw parsed data for internal workflow chaining without leaking it in responses.
+        self._internal.last_raw_data = parsed.data
+        resp_summary = parsed.summary
+        resp_data = parsed.data
+        resp_findings = parsed.findings
+        resp_limitations = parsed.limitations
+        resp_target = target
+        resp_args = params.model_dump(mode="json")
+        if self.settings.privacy_mode == "tokenize":
+            resp_summary = self.privacy.tokenize_text(resp_summary)
+            resp_data = self.privacy.tokenize_value(resp_data)
+            resp_findings = [self._tokenize_finding(f) for f in resp_findings]
+            resp_limitations = [self.privacy.tokenize_text(x) for x in resp_limitations]
+            resp_target = (
+                self.privacy.tokenize_text(resp_target) if resp_target is not None else None
+            )
+            resp_args = self.privacy.tokenize_value(resp_args)
         rec = self.evidence.append(
             EvidenceRecord(
                 session_id=self.settings.session_id,
                 tool=name,
                 tool_version=probe.version or adapter.manifest.version,
-                target=target,
+                target=resp_target,
                 risk_level=adapter.manifest.risk_level,
                 provenance=Provenance.OBSERVATION,
-                summary=parsed.summary,
-                arguments=params.model_dump(mode="json"),
+                summary=resp_summary,
+                arguments=resp_args,
                 exit_code=exec_result.exit_code,
                 duration_ms=exec_result.duration_ms,
                 stdout_ref=stdout_meta.ref,
@@ -628,49 +698,121 @@ class CyberCoreService:
                 stdout_bytes=stdout_meta.byte_length,
                 stderr_bytes=stderr_meta.byte_length if stderr_meta else 0,
                 truncated=truncated,
-                data=parsed.data,
-                findings=parsed.findings,
-                limitations=parsed.limitations,
+                data=resp_data,
+                findings=resp_findings,
+                limitations=resp_limitations,
             )
         )
 
-        ok = exec_result.exit_code == 0
-        err = (
-            None
-            if ok
-            else ToolError(
+        err: ToolError | None
+        if name == "gitleaks" and parsed.data.get("parse_error"):
+            ok = False
+            err = ToolError(
                 code=ErrorCode.EXECUTION_FAILED,
-                message=f"Tool '{name}' exited with code {exec_result.exit_code}.",
-                remediation=f"Inspect stderr with read_output(ref='{stderr_meta.ref}')."
-                if stderr_meta
-                else None,
+                message=parsed.summary,
+                remediation="Verify gitleaks >= 8.21.3 produced a valid JSON array report.",
             )
-        )
+        else:
+            ok = exec_result.exit_code == 0
+            err = (
+                None
+                if ok
+                else ToolError(
+                    code=ErrorCode.EXECUTION_FAILED,
+                    message=f"Tool '{name}' exited with code {exec_result.exit_code}.",
+                    remediation=f"Inspect stderr with read_output(ref='{stderr_meta.ref}')."
+                    if stderr_meta
+                    else None,
+                )
+            )
         return ToolRunResponse(
             ok=ok,
             tool=name,
             evidence_id=rec.id,
-            summary=parsed.summary,
-            data=parsed.data,
-            findings=parsed.findings,
+            summary=resp_summary,
+            data=resp_data,
+            findings=resp_findings,
             stdout_ref=stdout_meta.ref,
             stderr_ref=stderr_meta.ref if stderr_meta else None,
             truncated=truncated,
-            limitations=parsed.limitations,
-            error=err,
+            limitations=resp_limitations,
+            error=self._tokenize_error(err)
+            if err is not None and self.settings.privacy_mode == "tokenize"
+            else err,
+        )
+
+    def _tokenize_finding(self, finding: Finding) -> Finding:
+        return finding.model_copy(
+            update={
+                "rule_id": self.privacy.tokenize_text(finding.rule_id),
+                "title": self.privacy.tokenize_text(finding.title),
+                "target": (
+                    self.privacy.tokenize_text(finding.target)
+                    if finding.target is not None
+                    else None
+                ),
+                "description": self.privacy.tokenize_text(finding.description),
+                "evidence": self.privacy.tokenize_value(finding.evidence),
+            }
+        )
+
+    def _tokenize_error(self, error: ToolError) -> ToolError:
+        return error.model_copy(
+            update={
+                "message": self.privacy.tokenize_text(error.message),
+                "remediation": (
+                    self.privacy.tokenize_text(error.remediation)
+                    if error.remediation is not None
+                    else None
+                ),
+                "details": self.privacy.tokenize_value(error.details),
+            }
+        )
+
+    def _safe_error_response(
+        self,
+        *,
+        tool: str,
+        error: ToolError,
+        approval_id: str | None = None,
+    ) -> ToolRunResponse:
+        final_error = (
+            self._tokenize_error(error) if self.settings.privacy_mode == "tokenize" else error
+        )
+        return ToolRunResponse(ok=False, tool=tool, approval_id=approval_id, error=final_error)
+
+    def _tokenize_record(self, rec: EvidenceRecord) -> EvidenceRecord:
+        return rec.model_copy(
+            update={
+                "target": (
+                    self.privacy.tokenize_text(rec.target) if rec.target is not None else None
+                ),
+                "summary": self.privacy.tokenize_text(rec.summary),
+                "arguments": self.privacy.tokenize_value(rec.arguments),
+                "data": self.privacy.tokenize_value(rec.data),
+                "findings": [self._tokenize_finding(f) for f in rec.findings],
+                "limitations": [self.privacy.tokenize_text(x) for x in rec.limitations],
+            }
         )
 
     def list_evidence(self, *, limit: int = 50, tool: str | None = None) -> list[EvidenceRecord]:
-        return self.evidence.list_records(limit=limit, tool=tool)
+        records = self.evidence.list_records(limit=limit, tool=tool)
+        if self.settings.privacy_mode == "tokenize":
+            return [self._tokenize_record(r) for r in records]
+        return records
 
     def get_evidence(self, evidence_id: str) -> EvidenceRecord | None:
-        return self.evidence.get(evidence_id)
+        rec = self.evidence.get(evidence_id)
+        if rec is None:
+            return None
+        return self._tokenize_record(rec) if self.settings.privacy_mode == "tokenize" else rec
 
     def read_output(self, ref: str, *, offset: int = 0, limit: int = 4000) -> dict[str, Any]:
-        return self.outputs.read_page(ref, offset=offset, limit=limit)
+        transform = self.privacy.tokenize_text if self.settings.privacy_mode == "tokenize" else None
+        return self.outputs.read_page(ref, offset=offset, limit=limit, transform=transform)
 
     def export_sarif(self, *, tool: str | None = None) -> dict[str, Any]:
-        records = self.evidence.list_records(limit=10000, tool=tool)
+        records = self.list_evidence(limit=10000, tool=tool)
         return export_sarif(records, tool_version=__version__)
 
     def list_approvals(self, status: ApprovalStatus | None = None) -> list[ApprovalRequest]:

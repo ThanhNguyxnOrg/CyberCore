@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from cybercore.adapters.gitleaks import GitleaksAdapter
 from cybercore.adapters.http_probe import HttpProbeAdapter
 from cybercore.adapters.nmap import NmapAdapter
 from cybercore.adapters.nuclei import NucleiAdapter
@@ -23,9 +24,11 @@ def register_default_adapters(registry: ToolRegistry) -> None:
     registry.register(SubfinderAdapter())
     registry.register(NucleiAdapter())
     registry.register(TrivyAdapter())
+    registry.register(GitleaksAdapter())
 
 
 __all__ = [
+    "GitleaksAdapter",
     "HttpProbeAdapter",
     "NmapAdapter",
     "NucleiAdapter",

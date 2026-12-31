@@ -1,4 +1,12 @@
-# CyberCore
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/cybercore-logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/cybercore-logo-light.png">
+    <img alt="CyberCore" src="assets/cybercore-logo-light.png" width="140">
+  </picture>
+</p>
+
+<h1 align="center">CyberCore</h1>
 
 Open-source, self-hosted, model-agnostic cybersecurity execution and governance core for CLI and MCP agents.
 
@@ -58,6 +66,7 @@ HTTP/SSE transport refuses non-loopback binds (`0.0.0.0`) by default and runs on
 | `subfinder` | `read_only` | `subfinder` | Passive subdomain discovery (JSONL, explicit source controls) |
 | `nuclei` | `intrusive` | `nuclei` | Single-use approval bound to target/templates/config; JSONL + SARIF |
 | `trivy` | `read_only` | `trivy` | Filesystem/image scan (JSON); `fs` scans restricted to `allowed_paths` |
+| `gitleaks` | `read_only` | `gitleaks` | Secret detection (JSON); restricted to `allowed_paths` with redaction |
 
 ## Workflows
 

@@ -311,10 +311,15 @@ class WorkflowRunner:
                     data=resp.data,
                     findings_count=len(resp.findings),
                 )
+                raw_data = getattr(
+                    getattr(self._service, "_internal", None),
+                    "last_raw_data",
+                    resp.data,
+                )
                 context["steps"][step.id] = {
                     "ok": True,
                     "summary": resp.summary,
-                    "data": resp.data,
+                    "data": raw_data if isinstance(raw_data, dict) else resp.data,
                     "evidence_id": resp.evidence_id,
                 }
             else:
