@@ -39,3 +39,62 @@ jobs:
         run: uv run bandit -r src/cybercore -ll
       - name: Tests (pytest)
         run: uv run pytest
+
+  package:
+    name: Build and smoke-test Python distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Set up Python
+        run: uv python install 3.12
+      - name: Build wheel and source distribution
+        run: uv build --out-dir dist
+      - name: Verify built-in workflows are packaged
+        run: |
+          python - <<'PY'
+          import tarfile
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          wheels = list(Path("dist").glob("*.whl"))
+          sdists = list(Path("dist").glob("*.tar.gz"))
+          if len(wheels) != 1 or len(sdists) != 1:
+              raise SystemExit(
+                  f"Expected one wheel and one sdist; found {len(wheels)} wheel(s), "
+                  f"{len(sdists)} sdist(s)"
+              )
+
+          with ZipFile(wheels[0]) as wheel:
+              wheel_workflows = [
+                  name for name in wheel.namelist()
+                  if name.startswith("cybercore/workflows/builtin/")
+                  and name.endswith((".yaml", ".yml"))
+              ]
+          with tarfile.open(sdists[0], "r:gz") as archive:
+              sdist_workflows = [
+                  name for name in archive.getnames()
+                  if "/src/cybercore/workflows/builtin/" in name
+                  and name.endswith((".yaml", ".yml"))
+              ]
+
+          if not wheel_workflows:
+              raise SystemExit("Wheel is missing built-in YAML workflows")
+          if not sdist_workflows:
+              raise SystemExit("Source distribution is missing built-in YAML workflows")
+          print(f"Wheel workflows: {len(wheel_workflows)}")
+          print(f"Source workflows: {len(sdist_workflows)}")
+          PY
+      - name: Smoke-test installed wheel
+        run: |
+          uv venv .release-venv
+          uv pip install --python .release-venv/bin/python dist/*.whl
+          .release-venv/bin/python - <<'PY'
+          import cybercore
+          from cybercore.workflows.engine import WorkflowRegistry
+
+          workflows = WorkflowRegistry().list_workflows()
+          if not workflows:
+              raise SystemExit("Installed wheel cannot discover built-in workflows")
+          print(f"CyberCore {cybercore.__version__}: {len(workflows)} built-in workflows")
+          PY
