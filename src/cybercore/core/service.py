@@ -22,6 +22,7 @@ from cybercore.domain.models import (
     ApprovalStatus,
     ErrorCode,
     EvidenceRecord,
+    Finding,
     ProbeResult,
     Provenance,
     ScopePolicy,
@@ -584,9 +585,13 @@ class CyberCoreService:
             persisted_stdout = redact_gitleaks_secrets(exec_result.stdout)
         else:
             persisted_stdout = exec_result.stdout
+        persisted_stderr = exec_result.stderr
+        if self.settings.privacy_mode == "tokenize":
+            persisted_stdout = self.privacy.tokenize_text(persisted_stdout)
+            persisted_stderr = self.privacy.tokenize_text(persisted_stderr)
         stdout_meta = self.outputs.put(persisted_stdout, suffix="out.txt")
         stderr_meta = (
-            self.outputs.put(exec_result.stderr, suffix="err.txt") if exec_result.stderr else None
+            self.outputs.put(persisted_stderr, suffix="err.txt") if persisted_stderr else None
         )
         truncated = len(exec_result.stdout) > self.settings.inline_output_chars
 
@@ -628,16 +633,29 @@ class CyberCoreService:
             )
 
         parsed = adapter.parse_output(exec_result, params)
+        resp_summary = parsed.summary
+        resp_data = parsed.data
+        resp_findings = parsed.findings
+        resp_target = target
+        resp_args = params.model_dump(mode="json")
+        if self.settings.privacy_mode == "tokenize":
+            resp_summary = self.privacy.tokenize_text(resp_summary)
+            resp_data = self.privacy.tokenize_value(resp_data)
+            resp_findings = [self._tokenize_finding(f) for f in resp_findings]
+            resp_target = (
+                self.privacy.tokenize_text(resp_target) if resp_target is not None else None
+            )
+            resp_args = self.privacy.tokenize_value(resp_args)
         rec = self.evidence.append(
             EvidenceRecord(
                 session_id=self.settings.session_id,
                 tool=name,
                 tool_version=probe.version or adapter.manifest.version,
-                target=target,
+                target=resp_target,
                 risk_level=adapter.manifest.risk_level,
                 provenance=Provenance.OBSERVATION,
-                summary=parsed.summary,
-                arguments=params.model_dump(mode="json"),
+                summary=resp_summary,
+                arguments=resp_args,
                 exit_code=exec_result.exit_code,
                 duration_ms=exec_result.duration_ms,
                 stdout_ref=stdout_meta.ref,
@@ -647,8 +665,8 @@ class CyberCoreService:
                 stdout_bytes=stdout_meta.byte_length,
                 stderr_bytes=stderr_meta.byte_length if stderr_meta else 0,
                 truncated=truncated,
-                data=parsed.data,
-                findings=parsed.findings,
+                data=resp_data,
+                findings=resp_findings,
                 limitations=parsed.limitations,
             )
         )
@@ -665,18 +683,13 @@ class CyberCoreService:
                 else None,
             )
         )
-        resp_summary = parsed.summary
-        resp_data = parsed.data
-        if self.settings.privacy_mode == "tokenize":
-            resp_summary = self.privacy.tokenize_text(resp_summary)
-            resp_data = self.privacy.tokenize_value(resp_data)
         return ToolRunResponse(
             ok=ok,
             tool=name,
             evidence_id=rec.id,
             summary=resp_summary,
             data=resp_data,
-            findings=parsed.findings,
+            findings=resp_findings,
             stdout_ref=stdout_meta.ref,
             stderr_ref=stderr_meta.ref if stderr_meta else None,
             truncated=truncated,
@@ -684,17 +697,54 @@ class CyberCoreService:
             error=err,
         )
 
+    def _tokenize_finding(self, finding: Finding) -> Finding:
+        return finding.model_copy(
+            update={
+                "title": self.privacy.tokenize_text(finding.title),
+                "target": (
+                    self.privacy.tokenize_text(finding.target)
+                    if finding.target is not None
+                    else None
+                ),
+                "description": self.privacy.tokenize_text(finding.description),
+                "evidence": self.privacy.tokenize_value(finding.evidence),
+            }
+        )
+
+    def _tokenize_record(self, rec: EvidenceRecord) -> EvidenceRecord:
+        return rec.model_copy(
+            update={
+                "target": (
+                    self.privacy.tokenize_text(rec.target) if rec.target is not None else None
+                ),
+                "summary": self.privacy.tokenize_text(rec.summary),
+                "arguments": self.privacy.tokenize_value(rec.arguments),
+                "data": self.privacy.tokenize_value(rec.data),
+                "findings": [self._tokenize_finding(f) for f in rec.findings],
+                "limitations": [self.privacy.tokenize_text(x) for x in rec.limitations],
+            }
+        )
+
     def list_evidence(self, *, limit: int = 50, tool: str | None = None) -> list[EvidenceRecord]:
-        return self.evidence.list_records(limit=limit, tool=tool)
+        records = self.evidence.list_records(limit=limit, tool=tool)
+        if self.settings.privacy_mode == "tokenize":
+            return [self._tokenize_record(r) for r in records]
+        return records
 
     def get_evidence(self, evidence_id: str) -> EvidenceRecord | None:
-        return self.evidence.get(evidence_id)
+        rec = self.evidence.get(evidence_id)
+        if rec is None:
+            return None
+        return self._tokenize_record(rec) if self.settings.privacy_mode == "tokenize" else rec
 
     def read_output(self, ref: str, *, offset: int = 0, limit: int = 4000) -> dict[str, Any]:
-        return self.outputs.read_page(ref, offset=offset, limit=limit)
+        page = self.outputs.read_page(ref, offset=offset, limit=limit)
+        if self.settings.privacy_mode == "tokenize" and isinstance(page.get("content"), str):
+            page["content"] = self.privacy.tokenize_text(page["content"])
+        return page
 
     def export_sarif(self, *, tool: str | None = None) -> dict[str, Any]:
-        records = self.evidence.list_records(limit=10000, tool=tool)
+        records = self.list_evidence(limit=10000, tool=tool)
         return export_sarif(records, tool_version=__version__)
 
     def list_approvals(self, status: ApprovalStatus | None = None) -> list[ApprovalRequest]:

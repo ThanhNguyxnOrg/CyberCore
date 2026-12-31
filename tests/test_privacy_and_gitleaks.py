@@ -76,6 +76,10 @@ def test_gitleaks_redaction_scope_and_docker_guard(
     assert "SUPER_SECRET_VALUE_12345" not in redacted
     assert "[REDACTED]" in redacted
 
+    # Unexpected JSON shapes and non-object list items must fail closed.
+    assert "DICT_SECRET" not in redact_gitleaks_secrets('{"Secret": "DICT_SECRET"}')
+    assert "ARRAY_SECRET_STR" not in redact_gitleaks_secrets('["ARRAY_SECRET_STR"]')
+
     allowed_dir = tmp_path / "repo"
     allowed_dir.mkdir()
     outside_dir = tmp_path / "outside"
@@ -124,3 +128,80 @@ def test_gitleaks_redaction_scope_and_docker_guard(
     assert docker_resp.error.code == ErrorCode.RISK_DENIED
 
     assert WorkflowRegistry().get("secret_audit") is not None
+
+
+def test_privacy_mode_tokenizes_findings_evidence_output_and_sarif(tmp_path: Path) -> None:
+    from pydantic import BaseModel
+
+    from cybercore.domain.models import Finding, RiskLevel, Severity, ToolManifest
+    from cybercore.sdk.adapter import ParsedToolOutput, ToolAdapter
+
+    class LeakInput(BaseModel):
+        target: str
+
+    class LeakAdapter(ToolAdapter):
+        manifest = ToolManifest(
+            name="leak_test",
+            category="test",
+            summary="Emits sensitive values to test privacy mode",
+            risk_level=RiskLevel.READ_ONLY,
+            binary=None,
+            requires_target=True,
+        )
+        input_model = LeakInput
+
+        def build_command(self, params: BaseModel, binary_path: str | None = None) -> list[str]:
+            return []
+
+        def execute_in_process(self, params: BaseModel) -> ExecutionResult:
+            return ExecutionResult(
+                exit_code=0,
+                stdout="raw AKIAIOSFODNN7EXAMPLE from 192.168.10.20",
+                stderr="warn admin@example.com",
+                duration_ms=1,
+            )
+
+        def parse_output(self, result: ExecutionResult, params: BaseModel) -> ParsedToolOutput:
+            return ParsedToolOutput(
+                summary="Found AKIAIOSFODNN7EXAMPLE for admin@example.com",
+                data={"host": "192.168.10.20"},
+                findings=[
+                    Finding(
+                        rule_id="test.leak",
+                        title="Key AKIAIOSFODNN7EXAMPLE",
+                        severity=Severity.HIGH,
+                        target="192.168.10.20",
+                        description="Contact admin@example.com",
+                        evidence={"raw": "AKIAIOSFODNN7EXAMPLE"},
+                    )
+                ],
+            )
+
+    reg = ToolRegistry()
+    reg.register(LeakAdapter())
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(
+            state_dir=tmp_path / "state",
+            privacy_mode="tokenize",
+            allow_all_targets=True,
+            allow_private_ips=True,
+        ),
+        registry=reg,
+    )
+    resp = svc.run_tool("leak_test", {"target": "192.168.10.20"})
+    assert resp.ok
+    assert resp.evidence_id is not None
+    assert resp.stdout_ref is not None
+    assert resp.stderr_ref is not None
+
+    for blob in [
+        json.dumps(resp.model_dump(mode="json")),
+        json.dumps(svc.get_evidence(resp.evidence_id).model_dump(mode="json")),  # type: ignore[union-attr]
+        json.dumps([r.model_dump(mode="json") for r in svc.list_evidence()]),
+        json.dumps(svc.read_output(resp.stdout_ref)),
+        json.dumps(svc.read_output(resp.stderr_ref)),
+        json.dumps(svc.export_sarif()),
+    ]:
+        assert "AKIAIOSFODNN7EXAMPLE" not in blob
+        assert "192.168.10.20" not in blob
+        assert "admin@example.com" not in blob

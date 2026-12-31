@@ -28,15 +28,18 @@ def redact_gitleaks_secrets(raw_stdout: str) -> str:
     except json.JSONDecodeError:
         return "[REDACTED: non-JSON gitleaks output]"
     if not isinstance(items, list):
-        return raw_stdout
+        return "[REDACTED: unexpected gitleaks JSON shape]"
+    sanitized: list[object] = []
     for item in items:
         if not isinstance(item, dict):
+            sanitized.append("[REDACTED]")
             continue
         if "Secret" in item:
             item["Secret"] = "[REDACTED]"  # noqa: S105
         if "Match" in item:
             item["Match"] = "[REDACTED]"
-    return json.dumps(items)
+        sanitized.append(item)
+    return json.dumps(sanitized)
 
 
 class GitleaksInput(BaseModel):
