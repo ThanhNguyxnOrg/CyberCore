@@ -56,7 +56,7 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Require a version tag on main
+      - name: Validate version and main ancestry
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
@@ -64,7 +64,9 @@ jobs:
           git fetch origin main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
           python - <<'PY'
+          import ast
           import os
+          import re
           import tomllib
           from pathlib import Path
 
@@ -72,10 +74,37 @@ jobs:
           expected = str(project["version"])
           actual = os.environ["RELEASE_TAG"].removeprefix("v")
           if actual != expected:
+              raise SystemExit(f"Tag v{actual} does not match pyproject.toml version {expected}")
+
+          package = ast.parse(Path("src/cybercore/__init__.py").read_text(encoding="utf-8"))
+          package_version = None
+          for node in package.body:
+              if isinstance(node, ast.Assign) and any(
+                  isinstance(target, ast.Name) and target.id == "__version__"
+                  for target in node.targets
+              ):
+                  package_version = ast.literal_eval(node.value)
+                  break
+          if package_version != expected:
               raise SystemExit(
-                  f"Tag v{actual} does not match pyproject.toml version {expected}"
+                  f"src/cybercore/__init__.py version {package_version!r} "
+                  f"does not match project version {expected}"
               )
-          print(f"Validated release tag v{actual}")
+
+          config = Path("src/cybercore/core/config.py").read_text(encoding="utf-8")
+          image_match = re.search(
+              r'docker_image:\\s*str\\s*=\\s*["\\']ghcr\\.io/thanhnguyxnorg/'
+              r'cybercore-worker:([^"\\']+)["\\']',
+              config,
+          )
+          if not image_match or image_match.group(1) != expected:
+              actual_image = image_match.group(1) if image_match else "not found"
+              raise SystemExit(
+                  f"Default worker image tag {actual_image!r} does not match project version "
+                  f"{expected}"
+              )
+
+          print(f"Validated v{expected}, package version, worker image default, and main ancestry")
           PY
 
       - name: Build wheel and source distribution
@@ -98,14 +127,22 @@ jobs:
               ]
           if not workflows:
               raise SystemExit("The wheel does not contain built-in YAML workflows")
-          print("\n".join(workflows))
+          print("\\n".join(workflows))
           PY
 
       - name: Smoke-test installed wheel
         run: |
           uv venv .release-venv
-          uv pip install --python .release-venv/bin/python --no-deps dist/*.whl
-          .release-venv/bin/python -c "import cybercore; print(cybercore.__version__)"
+          uv pip install --python .release-venv/bin/python dist/*.whl
+          .release-venv/bin/python - <<'PY'
+          import cybercore
+          from cybercore.workflows.engine import WorkflowRegistry
+
+          workflows = WorkflowRegistry().list_workflows()
+          if not workflows:
+              raise SystemExit("Installed wheel cannot discover built-in workflows")
+          print(f"CyberCore {cybercore.__version__}: {len(workflows)} built-in workflows")
+          PY
 
       - name: Generate release checksums
         run: |
