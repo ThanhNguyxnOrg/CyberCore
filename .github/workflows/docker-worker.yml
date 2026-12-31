@@ -1,1 +1,146 @@
 name: Worker Image
+
+on:
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "Dockerfile.worker"
+      - ".github/workflows/docker-worker.yml"
+  push:
+    branches: ["main"]
+    paths:
+      - "Dockerfile.worker"
+      - ".github/workflows/docker-worker.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build and smoke-test worker image
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build worker image for smoke testing
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.worker
+          load: true
+          push: false
+          tags: cybercore-worker:pr
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test hardened worker image
+        run: |
+          set -euo pipefail
+          IMAGE=cybercore-worker:pr
+          FLAGS="--rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m --cap-drop ALL --security-opt no-new-privileges:true -e HOME=/tmp -e XDG_CONFIG_HOME=/tmp/.config -e XDG_CACHE_HOME=/tmp/.cache -e XDG_DATA_HOME=/tmp/.local/share"
+
+          echo "=== Check UID ==="
+          UID_OUT="$(docker run $FLAGS "$IMAGE" id -u)"
+          echo "uid=$UID_OUT"
+          test "$UID_OUT" = "65532"
+
+          echo "=== Check nmap ==="
+          docker run $FLAGS "$IMAGE" nmap --version
+
+          echo "=== Check httpx ==="
+          HTTPX_OUT="$(docker run $FLAGS "$IMAGE" httpx -version 2>&1)"
+          echo "$HTTPX_OUT"
+          echo "$HTTPX_OUT" | grep -iE "projectdiscovery|current version"
+
+          echo "=== Check subfinder ==="
+          SUBFINDER_OUT="$(docker run $FLAGS "$IMAGE" subfinder -version 2>&1)"
+          echo "$SUBFINDER_OUT"
+          echo "$SUBFINDER_OUT" | grep -iE "projectdiscovery|current version"
+
+          echo "=== Check nuclei ==="
+          NUCLEI_OUT="$(docker run $FLAGS "$IMAGE" nuclei -version 2>&1)"
+          echo "$NUCLEI_OUT"
+          echo "$NUCLEI_OUT" | grep -iE "projectdiscovery|nuclei engine version|current version"
+
+          echo "=== Check trivy ==="
+          docker run $FLAGS "$IMAGE" trivy --version
+
+          echo "=== Real Nuclei loopback scan ==="
+          mkdir -p /tmp/tpl
+          cat <<'EOF' > /tmp/tpl/smoke.yaml
+          id: cybercore-smoke-test
+          info:
+            name: CyberCore Smoke Test
+            author: cybercore
+            severity: info
+          http:
+            - method: GET
+              path:
+                - "{{BaseURL}}/"
+              matchers:
+                - type: word
+                  words:
+                    - "cybercore-ok"
+          EOF
+          docker run $FLAGS -v /tmp/tpl:/tpl:ro "$IMAGE" sh -c '
+            python3 -c "
+          import http.server, threading
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  b = b\"cybercore-ok\"
+                  self.send_response(200)
+                  self.send_header(\"Content-Length\", str(len(b)))
+                  self.end_headers()
+                  self.wfile.write(b)
+              def log_message(self, *a): pass
+          s = http.server.HTTPServer((\"127.0.0.1\", 18080), H)
+          threading.Thread(target=s.serve_forever, daemon=True).start()
+          import subprocess, sys
+          r = subprocess.run(
+              [\"nuclei\", \"-u\", \"http://127.0.0.1:18080\", \"-t\", \"/tpl/smoke.yaml\",
+               \"-jsonl\", \"-silent\", \"-no-interactsh\", \"-disable-update-check\"],
+              capture_output=True, text=True, check=False, timeout=30,
+          )
+          sys.stdout.write(r.stdout)
+          sys.stderr.write(r.stderr)
+          sys.exit(0 if \"cybercore-smoke-test\" in r.stdout else 1)
+          "
+          '
+
+  publish-main:
+    name: Publish main and commit tags to GHCR
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/thanhnguyxnorg/cybercore-worker
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-,format=short
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push multi-platform worker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.worker
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
