@@ -175,6 +175,7 @@ def test_privacy_mode_tokenizes_findings_evidence_output_and_sarif(tmp_path: Pat
                         evidence={"raw": "AKIAIOSFODNN7EXAMPLE"},
                     )
                 ],
+                limitations=["Contact admin@example.com about 192.168.10.20"],
             )
 
     reg = ToolRegistry()
@@ -205,3 +206,66 @@ def test_privacy_mode_tokenizes_findings_evidence_output_and_sarif(tmp_path: Pat
         assert "AKIAIOSFODNN7EXAMPLE" not in blob
         assert "192.168.10.20" not in blob
         assert "admin@example.com" not in blob
+
+    # Raw JSONL on disk must also have zero plaintext values (including limitations).
+    raw_disk = (tmp_path / "state" / "evidence.jsonl").read_text(encoding="utf-8")
+    assert "AKIAIOSFODNN7EXAMPLE" not in raw_disk
+    assert "192.168.10.20" not in raw_disk
+    assert "admin@example.com" not in raw_disk
+
+
+def test_privacy_mode_tokenizes_timeout_branch_on_disk(tmp_path: Path) -> None:
+    from pydantic import BaseModel
+
+    from cybercore.domain.models import RiskLevel, ToolManifest
+    from cybercore.sdk.adapter import ParsedToolOutput, ToolAdapter
+
+    class TimeoutInput(BaseModel):
+        target: str
+
+    class TimeoutAdapter(ToolAdapter):
+        manifest = ToolManifest(
+            name="timeout_leak",
+            category="test",
+            summary="Simulates timeout with sensitive target",
+            risk_level=RiskLevel.READ_ONLY,
+            binary=None,
+            requires_target=True,
+        )
+        input_model = TimeoutInput
+
+        def build_command(self, params: BaseModel, binary_path: str | None = None) -> list[str]:
+            return []
+
+        def execute_in_process(self, params: BaseModel) -> ExecutionResult:
+            return ExecutionResult(
+                exit_code=-1,
+                stdout="partial 10.20.30.40",
+                stderr="err admin@example.com",
+                duration_ms=1000,
+                timed_out=True,
+            )
+
+        def parse_output(self, result: ExecutionResult, params: BaseModel) -> ParsedToolOutput:
+            return ParsedToolOutput(summary="never used")
+
+    reg = ToolRegistry()
+    reg.register(TimeoutAdapter())
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(
+            state_dir=tmp_path / "state",
+            privacy_mode="tokenize",
+            allow_all_targets=True,
+            allow_private_ips=True,
+        ),
+        registry=reg,
+    )
+    resp = svc.run_tool("timeout_leak", {"target": "10.20.30.40"})
+    assert not resp.ok
+    assert resp.error is not None
+    assert resp.error.code == ErrorCode.EXECUTION_TIMEOUT
+
+    raw_disk = (tmp_path / "state" / "evidence.jsonl").read_text(encoding="utf-8")
+    assert "10.20.30.40" not in raw_disk
+    assert "admin@example.com" not in raw_disk
+    assert "IP_PRIV_001" in raw_disk

@@ -596,16 +596,29 @@ class CyberCoreService:
         truncated = len(exec_result.stdout) > self.settings.inline_output_chars
 
         if exec_result.timed_out:
+            timeout_target = target
+            timeout_args = params.model_dump(mode="json")
+            timeout_summary = f"{name} timed out after {timeout}s"
+            timeout_limitations = [f"Timed out after {timeout} seconds."]
+            if self.settings.privacy_mode == "tokenize":
+                timeout_target = (
+                    self.privacy.tokenize_text(timeout_target)
+                    if timeout_target is not None
+                    else None
+                )
+                timeout_args = self.privacy.tokenize_value(timeout_args)
+                timeout_summary = self.privacy.tokenize_text(timeout_summary)
+                timeout_limitations = [self.privacy.tokenize_text(x) for x in timeout_limitations]
             rec = self.evidence.append(
                 EvidenceRecord(
                     session_id=self.settings.session_id,
                     tool=name,
                     tool_version=probe.version or adapter.manifest.version,
-                    target=target,
+                    target=timeout_target,
                     risk_level=adapter.manifest.risk_level,
                     provenance=Provenance.OBSERVATION,
-                    summary=f"{name} timed out after {timeout}s",
-                    arguments=params.model_dump(mode="json"),
+                    summary=timeout_summary,
+                    arguments=timeout_args,
                     exit_code=exec_result.exit_code,
                     duration_ms=exec_result.duration_ms,
                     stdout_ref=stdout_meta.ref,
@@ -615,7 +628,7 @@ class CyberCoreService:
                     stdout_bytes=stdout_meta.byte_length,
                     stderr_bytes=stderr_meta.byte_length if stderr_meta else 0,
                     truncated=truncated,
-                    limitations=[f"Timed out after {timeout} seconds."],
+                    limitations=timeout_limitations,
                 )
             )
             return ToolRunResponse(
@@ -625,6 +638,7 @@ class CyberCoreService:
                 stdout_ref=stdout_meta.ref,
                 stderr_ref=stderr_meta.ref if stderr_meta else None,
                 truncated=truncated,
+                limitations=timeout_limitations,
                 error=ToolError(
                     code=ErrorCode.EXECUTION_TIMEOUT,
                     message=f"Tool '{name}' timed out after {timeout} seconds.",
@@ -636,12 +650,14 @@ class CyberCoreService:
         resp_summary = parsed.summary
         resp_data = parsed.data
         resp_findings = parsed.findings
+        resp_limitations = parsed.limitations
         resp_target = target
         resp_args = params.model_dump(mode="json")
         if self.settings.privacy_mode == "tokenize":
             resp_summary = self.privacy.tokenize_text(resp_summary)
             resp_data = self.privacy.tokenize_value(resp_data)
             resp_findings = [self._tokenize_finding(f) for f in resp_findings]
+            resp_limitations = [self.privacy.tokenize_text(x) for x in resp_limitations]
             resp_target = (
                 self.privacy.tokenize_text(resp_target) if resp_target is not None else None
             )
@@ -667,7 +683,7 @@ class CyberCoreService:
                 truncated=truncated,
                 data=resp_data,
                 findings=resp_findings,
-                limitations=parsed.limitations,
+                limitations=resp_limitations,
             )
         )
 
@@ -693,7 +709,7 @@ class CyberCoreService:
             stdout_ref=stdout_meta.ref,
             stderr_ref=stderr_meta.ref if stderr_meta else None,
             truncated=truncated,
-            limitations=parsed.limitations,
+            limitations=resp_limitations,
             error=err,
         )
 
