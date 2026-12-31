@@ -420,3 +420,63 @@ def test_privacy_mode_tokenizes_policy_denial_errors(tmp_path: Path) -> None:
     blob = json.dumps(denied.model_dump(mode="json"))
     assert "10.88.77.66" not in blob
     assert "IP_PRIV_" in blob
+
+
+def test_gitleaks_empty_stdout_zero_exit_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    adapter = GitleaksAdapter()
+    monkeypatch.setattr(
+        adapter,
+        "probe",
+        lambda backend: ProbeResult(tool="gitleaks", available=True, binary_path="gitleaks"),
+    )
+    reg = ToolRegistry()
+    reg.register(adapter)
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(state_dir=tmp_path / "state"),
+        registry=reg,
+        backend=_FakeBackend(""),
+        policy=ScopePolicy(allowed_paths=[str(repo)]),
+    )
+    resp = svc.run_tool("gitleaks", {"target": str(repo)})
+    assert not resp.ok
+    assert resp.error is not None
+    assert resp.error.code == ErrorCode.EXECUTION_FAILED
+
+
+def test_privacy_mode_tokenizes_trivy_registry_denial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cybercore.adapters.trivy import TrivyAdapter
+
+    adapter = TrivyAdapter()
+    monkeypatch.setattr(
+        adapter,
+        "probe",
+        lambda backend: ProbeResult(tool="trivy", available=True, binary_path="trivy"),
+    )
+    reg = ToolRegistry()
+    reg.register(adapter)
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(
+            state_dir=tmp_path / "state",
+            privacy_mode="tokenize",
+            allow_all_targets=True,
+            allow_private_ips=False,
+        ),
+        registry=reg,
+        backend=_FakeBackend("{}"),
+    )
+    denied = svc.run_tool(
+        "trivy",
+        {"scan_type": "image", "target": "10.99.88.77:5000/org/app:latest"},
+    )
+    assert not denied.ok
+    assert denied.error is not None
+    assert denied.error.code == ErrorCode.SCOPE_DENIED
+    blob = json.dumps(denied.model_dump(mode="json"))
+    assert "10.99.88.77" not in blob
+    assert "IP_PRIV_" in blob

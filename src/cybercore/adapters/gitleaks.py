@@ -193,13 +193,19 @@ class GitleaksAdapter(ToolAdapter):
                     summary=(
                         f"gitleaks failed for {cfg.target} (exit={result.exit_code}, no output)."
                     ),
-                    data={"target": cfg.target, "count": 0},
+                    data={"target": cfg.target, "count": 0, "parse_error": True},
                     limitations=limitations,
                 )
             return ParsedToolOutput(
-                summary=f"gitleaks found 0 secret(s) in {cfg.target}.",
-                data={"target": cfg.target, "count": 0},
-                limitations=limitations,
+                summary=(
+                    f"gitleaks produced empty stdout for {cfg.target} (exit=0); "
+                    "missing JSON report cannot be treated as a clean scan."
+                ),
+                data={"target": cfg.target, "count": 0, "parse_error": True},
+                limitations=[
+                    *limitations,
+                    "Empty stdout from gitleaks; expected a JSON array report.",
+                ],
             )
         try:
             items = json.loads(raw)

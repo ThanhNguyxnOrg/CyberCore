@@ -476,8 +476,7 @@ class CyberCoreService:
                 arguments=command[1:] if len(command) > 1 else None,
             )
             if not registry_decision.allowed:
-                return ToolRunResponse(
-                    ok=False,
+                return self._safe_error_response(
                     tool=name,
                     error=ToolError(
                         code=registry_decision.code or ErrorCode.SCOPE_DENIED,
