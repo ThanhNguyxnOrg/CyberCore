@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from cybercore import __version__
 from cybercore.adapters import register_default_adapters
+from cybercore.adapters.gitleaks import redact_gitleaks_secrets
 from cybercore.adapters.trivy import redact_trivy_secrets
 from cybercore.core.config import CyberCoreSettings
 from cybercore.core.registry import ToolRegistry
@@ -30,6 +31,7 @@ from cybercore.domain.models import (
 )
 from cybercore.evidence.store import EvidenceStore, OutputStore, export_sarif
 from cybercore.policy.engine import ApprovalStore, PermissionEngine, canonical_args_sha256
+from cybercore.policy.privacy import PrivacyVault
 from cybercore.runtime.docker import DockerSandboxBackend, SandboxConfig
 from cybercore.runtime.local import ExecutionBackend, LocalProcessBackend
 from cybercore.workflows.engine import WorkflowRegistry, WorkflowRunner
@@ -186,6 +188,7 @@ class CyberCoreService:
         self.evidence = EvidenceStore(self.settings.evidence_path)
         self.policy = policy or self.settings.build_scope_policy()
         self.permissions = PermissionEngine(self.policy, self.approvals)
+        self.privacy = PrivacyVault()
         if registry is None:
             self.registry = ToolRegistry()
             register_default_adapters(self.registry)
@@ -317,6 +320,19 @@ class CyberCoreService:
                     remediation="Run trivy image with CYBERCORE_BACKEND=local.",
                 ),
             )
+        if is_docker and name == "gitleaks":
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=ErrorCode.RISK_DENIED,
+                    message=(
+                        "Gitleaks scans cannot run automatically in DockerSandboxBackend "
+                        "because host repository paths are not bind-mounted into the worker."
+                    ),
+                    remediation="Run gitleaks with CYBERCORE_BACKEND=local.",
+                ),
+            )
         if is_docker and name == "nuclei":
             return ToolRunResponse(
                 ok=False,
@@ -409,7 +425,7 @@ class CyberCoreService:
                     ),
                 )
             canonical_args["template_digests"] = template_digests
-        if name == "trivy" and getattr(params, "scan_type", None) == "fs":
+        if (name == "trivy" and getattr(params, "scan_type", None) == "fs") or name == "gitleaks":
             raw_target = str(getattr(params, "target", ""))
             resolved_target = Path(raw_target).resolve()
             allowed_roots = (
@@ -562,9 +578,12 @@ class CyberCoreService:
             else:
                 exec_result = self.backend.execute(command, timeout_seconds=timeout)
 
-        persisted_stdout = (
-            redact_trivy_secrets(exec_result.stdout) if name == "trivy" else exec_result.stdout
-        )
+        if name == "trivy":
+            persisted_stdout = redact_trivy_secrets(exec_result.stdout)
+        elif name == "gitleaks":
+            persisted_stdout = redact_gitleaks_secrets(exec_result.stdout)
+        else:
+            persisted_stdout = exec_result.stdout
         stdout_meta = self.outputs.put(persisted_stdout, suffix="out.txt")
         stderr_meta = (
             self.outputs.put(exec_result.stderr, suffix="err.txt") if exec_result.stderr else None
@@ -646,12 +665,17 @@ class CyberCoreService:
                 else None,
             )
         )
+        resp_summary = parsed.summary
+        resp_data = parsed.data
+        if self.settings.privacy_mode == "tokenize":
+            resp_summary = self.privacy.tokenize_text(resp_summary)
+            resp_data = self.privacy.tokenize_value(resp_data)
         return ToolRunResponse(
             ok=ok,
             tool=name,
             evidence_id=rec.id,
-            summary=parsed.summary,
-            data=parsed.data,
+            summary=resp_summary,
+            data=resp_data,
             findings=parsed.findings,
             stdout_ref=stdout_meta.ref,
             stderr_ref=stderr_meta.ref if stderr_meta else None,

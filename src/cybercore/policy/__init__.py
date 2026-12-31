@@ -7,10 +7,12 @@ from cybercore.policy.engine import (
     canonical_args_sha256,
     extract_host,
 )
+from cybercore.policy.privacy import PrivacyVault
 
 __all__ = [
     "ApprovalStore",
     "PermissionEngine",
+    "PrivacyVault",
     "ScopePolicy",
     "canonical_args_sha256",
     "extract_host",
