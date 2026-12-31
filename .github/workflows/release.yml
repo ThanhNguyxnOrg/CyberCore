@@ -93,8 +93,8 @@ jobs:
 
           config = Path("src/cybercore/core/config.py").read_text(encoding="utf-8")
           image_match = re.search(
-              r'docker_image:\\s*str\\s*=\\s*["\\']ghcr\\.io/thanhnguyxnorg/'
-              r'cybercore-worker:([^"\\']+)["\\']',
+              r'docker_image:\s*str\s*=\s*"ghcr\.io/thanhnguyxnorg/'
+              r'cybercore-worker:([^"]+)"',
               config,
           )
           if not image_match or image_match.group(1) != expected:
