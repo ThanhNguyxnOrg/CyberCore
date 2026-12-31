@@ -33,7 +33,7 @@ _SEVERITY_MAP: dict[str, Severity] = {
 class NucleiInput(BaseModel):
     """Input schema for approval-gated ProjectDiscovery Nuclei scans."""
 
-    target: str = Field(description="Target URL or hostname within authorized scope.")
+    target: str = Field(description="Single target URL or hostname within authorized scope.")
     templates: list[str] = Field(
         min_length=1,
         description="Required explicit relative local template file or directory paths.",
@@ -51,6 +51,20 @@ class NucleiInput(BaseModel):
         default=True,
         description="Disable external OAST/Interactsh callbacks by default.",
     )
+    disable_redirects: bool = Field(
+        default=True,
+        description="Disable HTTP redirects inside templates so scope cannot be bypassed.",
+    )
+
+    @field_validator("target")
+    @classmethod
+    def _validate_single_target(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or cleaned.startswith("-"):
+            raise ValueError(f"Invalid Nuclei target: {value!r}")
+        if any(ch in cleaned for ch in (",", " ", "\t", "\n", "\r")):
+            raise ValueError("Nuclei target must be a single URL or hostname (no lists/spaces).")
+        return cleaned
 
     @field_validator("templates")
     @classmethod
@@ -153,6 +167,8 @@ class NucleiAdapter(ToolAdapter):
         ]
         if cfg.disable_interactsh:
             cmd.append("-no-interactsh")
+        if cfg.disable_redirects:
+            cmd.append("-disable-redirects")
         if cfg.templates:
             for tpl in cfg.templates:
                 cmd.extend(["-t", tpl])

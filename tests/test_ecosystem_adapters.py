@@ -81,6 +81,10 @@ def test_nuclei_validation_sarif_and_config_bound_approval(
         NucleiInput(target="https://example.com", templates=[r"\\server\share\tpl.yaml"])
     with pytest.raises(ValidationError):
         NucleiInput(target="https://example.com", tags=["bad tag!"])
+    with pytest.raises(ValidationError):
+        NucleiInput(target="https://a.example.com,https://b.example.com", templates=["t.yaml"])
+    with pytest.raises(ValidationError):
+        NucleiInput(target="https://a.example.com https://b.example.com", templates=["t.yaml"])
 
     tpl_dir = tmp_path / "templates"
     tpl_dir.mkdir()
@@ -97,6 +101,7 @@ def test_nuclei_validation_sarif_and_config_bound_approval(
     )
     cmd = adapter.build_command(params, binary_path="nuclei")
     assert "-no-interactsh" in cmd
+    assert "-disable-redirects" in cmd
     assert "-disable-update-check" in cmd
     assert "-jsonl" in cmd
     assert "-rate-limit" in cmd and "10" in cmd
@@ -157,6 +162,17 @@ def test_nuclei_validation_sarif_and_config_bound_approval(
     assert missing_tpl.error is not None
     assert missing_tpl.error.code == ErrorCode.INVALID_INPUT
 
+    # Non-YAML template list indirection file is rejected.
+    list_file = tmp_path / "list.txt"
+    list_file.write_text("http/cves/\n", encoding="utf-8")
+    list_resp = svc.run_tool(
+        "nuclei",
+        {"target": "https://example.com", "templates": ["list.txt"]},
+    )
+    assert not list_resp.ok
+    assert list_resp.error is not None
+    assert list_resp.error.code == ErrorCode.INVALID_INPUT
+
     # Exact config succeeds once and exports SARIF.
     ok_run = svc.run_tool("nuclei", params.model_dump(), approval_id=first.approval_id)
     assert ok_run.ok
@@ -214,6 +230,17 @@ def test_nuclei_approval_invalidated_when_template_file_changes(
     assert not missing_tpl.ok
     assert missing_tpl.error is not None
     assert missing_tpl.error.code == ErrorCode.INVALID_INPUT
+
+    # Non-YAML template list indirection file is rejected.
+    list_file = tmp_path / "list.txt"
+    list_file.write_text("http/cves/\n", encoding="utf-8")
+    list_resp = svc.run_tool(
+        "nuclei",
+        {"target": "https://example.com", "templates": ["list.txt"]},
+    )
+    assert not list_resp.ok
+    assert list_resp.error is not None
+    assert list_resp.error.code == ErrorCode.INVALID_INPUT
 
 
 def test_trivy_parsing_and_allowed_paths_enforcement(
@@ -320,6 +347,12 @@ def test_trivy_parsing_and_allowed_paths_enforcement(
 
     allowed = svc.run_tool("trivy", {"target": str(allowed_dir), "scan_type": "fs"})
     assert allowed.ok
+    trivy_cmd = TrivyAdapter().build_command(
+        TrivyInput(target=str(allowed_dir), scan_type="fs"), binary_path="trivy"
+    )
+    assert "--config" in trivy_cmd
+    assert "--ignorefile" in trivy_cmd
+    assert "--secret-config" in trivy_cmd
     assert len(allowed.findings) == 3
     assert allowed.findings[0].severity.value == "critical"
     assert allowed.findings[1].rule_id == "trivy.misconfig.DS002"

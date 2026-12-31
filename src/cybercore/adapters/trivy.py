@@ -154,6 +154,12 @@ class TrivyAdapter(ToolAdapter):
             "--format",
             "json",
             "--quiet",
+            "--config",
+            "",
+            "--ignorefile",
+            "",
+            "--secret-config",
+            "",
             "--scanners",
             ",".join(cfg.scanners),
         ]
