@@ -7,7 +7,7 @@ This repository publishes GitHub Release assets and the Docker worker image to G
 Before treating CI as merge protection, create a ruleset for the `main` branch in **Settings → Rules → Rulesets**:
 
 - Require a pull request before merging and at least one approval.
-- Require all four `CI / verify (...)` matrix checks (Ubuntu/Windows × Python 3.12/3.13).
+- Require all eight `CI / verify (...)` matrix checks (Ubuntu/Windows × Python 3.12/3.13/3.14/3.15).
 - Require `CI / Build and smoke-test Python distributions`.
 - Require `Dependency Review / Review dependency changes`.
 - Require conversation resolution and block force pushes/deletion.
@@ -41,7 +41,7 @@ Use the exact version in `pyproject.toml`; the workflow rejects tags that do not
 
 The `Release` workflow runs on `v*` tags. It:
 
-- repeats ruff, format, mypy, Bandit, and pytest on Ubuntu + Windows and Python 3.12 + 3.13;
+- repeats ruff, format, mypy, Bandit, and pytest on Ubuntu + Windows and Python 3.12, 3.13, 3.14, and 3.15;
 - checks that the tag, package version, runtime `__version__`, and default GHCR worker image tag agree;
 - builds a wheel and source distribution and verifies that built-in YAML workflows are packaged;
 - installs the wheel and checks that the installed package can discover its built-in workflows;
