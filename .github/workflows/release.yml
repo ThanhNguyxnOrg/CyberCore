@@ -129,6 +129,8 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/thanhnguyxnorg/cybercore-worker
+          flavor: |
+            latest=false
           tags: |
             type=semver,pattern={{version}}
             type=sha,prefix=sha-,format=short
