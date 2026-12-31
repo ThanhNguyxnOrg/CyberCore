@@ -10,7 +10,7 @@
 
 Open-source, self-hosted, model-agnostic cybersecurity execution and governance core for CLI and MCP agents.
 
-CyberCore separates **reasoning** (Claude, Codex, OpenCode, or any MCP client) from **execution** (local process or future sandbox backends) behind a small, auditable core:
+CyberCore separates **reasoning** (Claude, Codex, OpenCode, or any MCP client) from **execution** (local process or opt-in hardened Docker sandbox) behind a small, auditable core:
 
 - **Shared Core Service:** Both the `cybercore` CLI (Typer) and the FastMCP server call the same `CyberCoreService`.
 - **Focused MCP Surface (12 tools):** Avoids dumping 100+ raw tool schemas into LLM context windows and keeps approval decisions CLI-only so agents cannot self-approve risky actions.
@@ -22,10 +22,19 @@ CyberCore separates **reasoning** (Claude, Codex, OpenCode, or any MCP client) f
 
 Requires Python `>=3.12` and [`uv`](https://docs.astral.sh/uv/).
 
+Install from source:
+
 ```bash
 uv sync --dev
 uv run cybercore doctor
 uv run cybercore tools
+```
+
+Or install the packaged wheel from [GitHub Releases](https://github.com/ThanhNguyxnOrg/CyberCore/releases/latest):
+
+```bash
+uv tool install ./cybercore-0.1.0-py3-none-any.whl
+cybercore doctor
 ```
 
 Run the built-in read-only HTTP probe (no external binaries required):
@@ -35,6 +44,27 @@ uv run cybercore run http_probe --target https://example.com --allow-scope
 uv run cybercore evidence list
 uv run cybercore evidence sarif -o findings.sarif
 ```
+
+## Approvals & Configuration
+
+High-risk tools (such as `nuclei`) require a single-use, expiring approval ticket bound to the exact tool, target, canonical arguments, and template digests. Approvals are **CLI-only** so MCP agents cannot self-approve:
+
+```bash
+uv run cybercore approvals list
+uv run cybercore approvals decide <approval-id> --approve   # or --deny
+```
+
+Key environment variables (`CYBERCORE_` prefix):
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `CYBERCORE_PRIVACY_MODE` | `off` | Set to `tokenize` to replace IPs, emails, and credentials with stable session tokens across outputs, evidence, and errors |
+| `CYBERCORE_ALLOWED_PATHS` | `[]` | JSON list of authorized filesystem roots for `trivy` (`fs`) and `gitleaks` (defaults to current working directory) |
+| `CYBERCORE_ALLOW_PRIVATE_IPS` | `false` | Allow RFC1918/loopback/private CIDR targets when explicitly authorized |
+| `CYBERCORE_ALLOW_ALL_TARGETS` | `false` | Disable target scope allowlist checks (use only in controlled test environments) |
+| `CYBERCORE_BACKEND` | `local` | Execution backend: `local` or opt-in `docker` |
+| `CYBERCORE_DOCKER_IMAGE` | `ghcr.io/thanhnguyxnorg/cybercore-worker:0.1.0` | Worker image used when `CYBERCORE_BACKEND=docker` |
+| `CYBERCORE_DOCKER_NETWORK_MODE` | `none` | Docker network mode: `none` or `internal_proxy` |
 
 ## MCP Server
 
@@ -80,14 +110,18 @@ uv run cybercore workflows run web_quick_check --inputs '{"target":"https://exam
 
 Workflow schemas are strict (`extra="forbid"`), use `yaml.safe_load()` only, and substitute `{{ dotted.path }}` templates without `eval` or Jinja2.
 
+Built-in workflows: `web_quick_check`, `recon_basic`, `subdomain_enum`, `local_code_audit`, `secret_audit`.
+
 ## Docker Sandbox (Opt-in)
 
-`LocalProcessBackend` remains the default backend. To build the hardened worker image locally and opt in:
+`LocalProcessBackend` remains the default backend. Pull the published GHCR image (or build locally from `Dockerfile.worker`) and opt in:
 
 ```bash
-docker build -f Dockerfile.worker -t cybercore-worker:local .
+docker pull ghcr.io/thanhnguyxnorg/cybercore-worker:0.1.0
+# Or build locally:
+# docker build -f Dockerfile.worker -t cybercore-worker:local .
 export CYBERCORE_BACKEND=docker
-export CYBERCORE_DOCKER_IMAGE=cybercore-worker:local
+export CYBERCORE_DOCKER_IMAGE=ghcr.io/thanhnguyxnorg/cybercore-worker:0.1.0
 ```
 
 Hardened defaults enforced by `SandboxConfig`:
@@ -99,7 +133,7 @@ Hardened defaults enforced by `SandboxConfig`:
 - Defaults to `--network none` (no network access inside the worker)
 - Optional `internal_proxy` mode verifies `Internal=true` at runtime before launching `docker run` (failing closed if the network is missing or unrestricted) and forwards `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` to an operator-managed or `EgressProxyServer` pinned-IP proxy (automatic sidecar lifecycle spawning is deferred to a follow-up slice)
 - Host in-process adapters (like `http_probe`) are **refused** under `CYBERCORE_BACKEND=docker` rather than silently executing on the host
-- External adapters use container-side binary names (never host paths) when running in Docker; `Dockerfile.worker` ships `nmap`, ProjectDiscovery `httpx`, and `ca-certificates` as non-root `65532:65532` (published to GHCR by `.github/workflows/docker-worker.yml`)
+- External adapters use container-side binary names (never host paths) when running in Docker; `Dockerfile.worker` ships `nmap`, ProjectDiscovery `httpx`, `subfinder`, `nuclei`, `trivy`, and `ca-certificates` as non-root `65532:65532` (published to GHCR by `.github/workflows/docker-worker.yml`)
 
 ## Development
 
