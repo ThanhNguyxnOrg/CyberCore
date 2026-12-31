@@ -30,7 +30,7 @@ class CyberCoreSettings(BaseSettings):
     max_auto_risk: RiskLevel = RiskLevel.ACTIVE_RECON
     privacy_mode: Literal["off", "tokenize"] = "off"
     backend: Literal["local", "docker"] = "local"
-    docker_image: str = "ghcr.io/thanhnguyxnorg/cybercore-worker:0.1.0"
+    docker_image: str = "ghcr.io/thanhnguyxnorg/cybercore-worker:0.0.1"
     docker_network_mode: Literal["none", "internal_proxy"] = "none"
     docker_internal_network: str | None = None
     docker_memory_limit: str = "512m"

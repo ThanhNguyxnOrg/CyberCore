@@ -20,7 +20,7 @@ _FORBIDDEN_USERS = {"0", "0:0", "root", "root:root"}
 class SandboxConfig(BaseModel):
     """Hardened container isolation contract for worker execution."""
 
-    image: str = "ghcr.io/thanhnguyxnorg/cybercore-worker:0.1.0"
+    image: str = "ghcr.io/thanhnguyxnorg/cybercore-worker:0.0.1"
     user: str = "65532:65532"
     read_only_rootfs: bool = True
     tmpfs_mounts: list[str] = Field(

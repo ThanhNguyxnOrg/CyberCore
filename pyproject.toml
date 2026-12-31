@@ -1,6 +1,6 @@
 [project]
 name = "cybercore"
-version = "0.1.0"
+version = "0.0.1"
 description = "Open-source, self-hosted, model-agnostic cybersecurity execution and governance core for CLI and MCP agents."
 readme = "README.md"
 license = "Apache-2.0"
