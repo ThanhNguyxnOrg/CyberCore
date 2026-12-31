@@ -28,10 +28,12 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 class PrivacyVault:
     """Thread-safe session-scoped tokenizer replacing sensitive values with placeholders."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, session_prefix: str | None = None) -> None:
         self._lock = threading.Lock()
         self._forward: dict[tuple[str, str], str] = {}
         self._counters: dict[str, int] = {}
+        cleaned = re.sub(r"[^A-Za-z0-9]", "", session_prefix or "")[:8].upper()
+        self._prefix = f"{cleaned}_" if cleaned else ""
 
     def _token_for(self, category: str, raw: str) -> str:
         key = (category, raw)
@@ -41,7 +43,7 @@ class PrivacyVault:
                 return existing
             idx = self._counters.get(category, 0) + 1
             self._counters[category] = idx
-            token = f"{category}_{idx:03d}"
+            token = f"{category}_{self._prefix}{idx:03d}"
             self._forward[key] = token
             return token
 
@@ -64,11 +66,16 @@ class PrivacyVault:
         return out
 
     def tokenize_value(self, value: Any) -> Any:
-        """Recursively tokenize strings inside dicts, lists, and tuples."""
+        """Recursively tokenize strings inside dicts (keys and values), lists, and tuples."""
         if isinstance(value, str):
             return self.tokenize_text(value)
         if isinstance(value, list):
             return [self.tokenize_value(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(self.tokenize_value(item) for item in value)
         if isinstance(value, dict):
-            return {k: self.tokenize_value(v) for k, v in value.items()}
+            return {
+                (self.tokenize_text(k) if isinstance(k, str) else k): self.tokenize_value(v)
+                for k, v in value.items()
+            }
         return value

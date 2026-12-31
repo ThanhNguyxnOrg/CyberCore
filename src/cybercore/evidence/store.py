@@ -46,13 +46,23 @@ class OutputStore:
         target.write_bytes(raw)
         return StoredOutput(ref=ref, sha256=digest, byte_length=len(raw))
 
-    def read_page(self, ref: str, *, offset: int = 0, limit: int = 4000) -> dict[str, Any]:
+    def read_page(
+        self,
+        ref: str,
+        *,
+        offset: int = 0,
+        limit: int = 4000,
+        transform: Any | None = None,
+    ) -> dict[str, Any]:
         if not _SAFE_REF_RE.match(ref):
             raise ValueError(f"Invalid output reference: {ref!r}")
         path = (self._root / ref).resolve()
         if path.parent != self._root.resolve() or not path.exists():
             raise FileNotFoundError(f"Output reference not found: {ref}")
         text = path.read_text(encoding="utf-8", errors="replace")
+        # Apply optional privacy transform BEFORE slicing so secrets split across pages are caught.
+        if transform is not None:
+            text = transform(text)
         safe_offset = max(0, offset)
         safe_limit = max(1, min(limit, 32000))
         chunk = text[safe_offset : safe_offset + safe_limit]

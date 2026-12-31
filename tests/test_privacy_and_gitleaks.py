@@ -39,6 +39,8 @@ def test_privacy_vault_tokenizes_deterministically() -> None:
         "summary": "Found AKIAIOSFODNN7EXAMPLE for admin@example.com on 192.168.1.10",
         "headers": ["Authorization: Bearer abcdefghijklmnopqrstuvwx"],
         "repeat": "192.168.1.10",
+        "pair": ("admin@example.com", "192.168.1.10"),
+        "admin@example.com": {"192.168.1.10": "ok"},
     }
     tokenized = vault.tokenize_value(sample)
     serialized = json.dumps(tokenized)
@@ -50,7 +52,17 @@ def test_privacy_vault_tokenizes_deterministically() -> None:
     assert "EMAIL_001" in tokenized["summary"]
     assert "IP_PRIV_001" in tokenized["summary"]
     assert tokenized["repeat"] == "IP_PRIV_001"
+    assert isinstance(tokenized["pair"], tuple)
+    assert tokenized["pair"] == ("EMAIL_001", "IP_PRIV_001")
+    assert "EMAIL_001" in tokenized
+    assert "IP_PRIV_001" in tokenized["EMAIL_001"]
     assert "Bearer TOKEN_001" in tokenized["headers"][0]
+
+
+def test_privacy_vault_session_prefix_prevents_collisions() -> None:
+    v1 = PrivacyVault(session_prefix="aaaa1111")
+    v2 = PrivacyVault(session_prefix="bbbb2222")
+    assert v1.tokenize_text("10.0.0.1") != v2.tokenize_text("10.0.0.1")
 
 
 def test_gitleaks_redaction_scope_and_docker_guard(
@@ -268,4 +280,78 @@ def test_privacy_mode_tokenizes_timeout_branch_on_disk(tmp_path: Path) -> None:
     raw_disk = (tmp_path / "state" / "evidence.jsonl").read_text(encoding="utf-8")
     assert "10.20.30.40" not in raw_disk
     assert "admin@example.com" not in raw_disk
-    assert "IP_PRIV_001" in raw_disk
+    assert "IP_PRIV_" in raw_disk
+
+
+def test_privacy_mode_tokenizes_split_page_secret_and_validation_errors(tmp_path: Path) -> None:
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(
+            state_dir=tmp_path / "state",
+            privacy_mode="tokenize",
+            allow_all_targets=True,
+            allow_private_ips=True,
+        )
+    )
+    # Persist a secret across a small page boundary; read_output must tokenize before slicing.
+    meta = svc.outputs.put("prefix123456 AKIAIOSFODNN7EXAMPLE suffix")
+    p1 = svc.read_output(meta.ref, offset=0, limit=16)["content"]
+    p2 = svc.read_output(meta.ref, offset=16, limit=30)["content"]
+    assert "AKIAIOSFODNN7EXAMPLE" not in (p1 + p2)
+    assert "CRED_" in (p1 + p2)
+
+    # Early validation error must not leak sensitive input values.
+    bad = svc.run_tool("http_probe", {"target": "http://10.9.8.7/", "method": "admin@example.com"})
+    assert not bad.ok
+    blob = json.dumps(bad.model_dump(mode="json"))
+    assert "admin@example.com" not in blob
+
+
+def test_gitleaks_probe_failure_empty_nonzero_suppression_warning_and_git_subdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = GitleaksAdapter()
+    monkeypatch.setattr(adapter, "resolve_binary", lambda: "/usr/bin/gitleaks")
+    failed_probe = adapter.probe(
+        type(
+            "FailBackend",
+            (),
+            {
+                "execute": lambda self, cmd, timeout_seconds=10, cwd=None: ExecutionResult(
+                    exit_code=1, stdout="", stderr="boom", duration_ms=1
+                )
+            },
+        )()
+    )
+    assert not failed_probe.available
+
+    # Suppression files trigger explicit limitation warnings, and empty nonzero is not clean.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".gitleaks.toml").write_text("", encoding="utf-8")
+    (repo / ".gitleaksignore").write_text("", encoding="utf-8")
+    parsed = adapter.parse_output(
+        ExecutionResult(exit_code=2, stdout="", stderr="error", duration_ms=1),
+        GitleaksInput(target=str(repo)),
+    )
+    assert "failed" in parsed.summary.lower()
+    assert any(".gitleaks.toml" in note for note in parsed.limitations)
+    assert any(".gitleaksignore" in note for note in parsed.limitations)
+
+    # no_git=False on a subdirectory without .git is denied by ScopePolicy.
+    monkeypatch.setattr(
+        adapter,
+        "probe",
+        lambda backend: ProbeResult(tool="gitleaks", available=True, binary_path="gitleaks"),
+    )
+    reg = ToolRegistry()
+    reg.register(adapter)
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(state_dir=tmp_path / "state"),
+        registry=reg,
+        backend=_FakeBackend("[]"),
+        policy=ScopePolicy(allowed_paths=[str(repo)]),
+    )
+    sub_resp = svc.run_tool("gitleaks", {"target": str(repo), "no_git": False})
+    assert not sub_resp.ok
+    assert sub_resp.error is not None
+    assert sub_resp.error.code == ErrorCode.SCOPE_DENIED

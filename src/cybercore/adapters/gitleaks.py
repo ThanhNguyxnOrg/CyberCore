@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -88,7 +89,27 @@ class GitleaksAdapter(ToolAdapter):
         base = super().probe(backend)
         if not base.available or not base.binary_path:
             return base
-        res = backend.execute([base.binary_path, "version"], timeout_seconds=10)
+        try:
+            res = backend.execute([base.binary_path, "version"], timeout_seconds=10)
+        except OSError as exc:
+            return ProbeResult(
+                tool=self.manifest.name,
+                available=False,
+                binary_path=base.binary_path,
+                reason=f"Failed to execute gitleaks version probe: {exc}",
+                remediation=self.install_hint(),
+            )
+        if res.timed_out or res.exit_code != 0:
+            return ProbeResult(
+                tool=self.manifest.name,
+                available=False,
+                binary_path=base.binary_path,
+                reason=(
+                    f"Gitleaks version probe failed "
+                    f"(exit={res.exit_code}, timeout={res.timed_out})."
+                ),
+                remediation=self.install_hint(),
+            )
         version_line = next((ln.strip() for ln in res.stdout.splitlines() if ln.strip()), None)
         return ProbeResult(
             tool=self.manifest.name,
@@ -121,10 +142,27 @@ class GitleaksAdapter(ToolAdapter):
     def parse_output(self, result: ExecutionResult, params: BaseModel) -> ParsedToolOutput:
         cfg = GitleaksInput.model_validate(params)
         raw = result.stdout.strip()
+        limitations = ["All secret and match values are redacted before storage and reporting."]
+        target_path = Path(cfg.target)
+        for sup_file in (".gitleaks.toml", ".gitleaksignore"):
+            if (target_path / sup_file).exists():
+                limitations.append(
+                    f"Target repository contains '{sup_file}' which may suppress findings."
+                )
+
         if not raw:
+            if result.exit_code != 0:
+                return ParsedToolOutput(
+                    summary=(
+                        f"gitleaks failed for {cfg.target} (exit={result.exit_code}, no output)."
+                    ),
+                    data={"target": cfg.target, "count": 0},
+                    limitations=limitations,
+                )
             return ParsedToolOutput(
                 summary=f"gitleaks found 0 secret(s) in {cfg.target}.",
                 data={"target": cfg.target, "count": 0},
+                limitations=limitations,
             )
         try:
             items = json.loads(raw)
@@ -166,5 +204,5 @@ class GitleaksAdapter(ToolAdapter):
             summary=f"gitleaks found {len(findings)} secret(s) in {cfg.target}.",
             data={"target": cfg.target, "count": len(findings)},
             findings=findings,
-            limitations=["All secret and match values are redacted before storage and reporting."],
+            limitations=limitations,
         )

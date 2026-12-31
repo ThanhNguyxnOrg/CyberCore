@@ -6,6 +6,7 @@ import hashlib
 import platform
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -189,7 +190,8 @@ class CyberCoreService:
         self.evidence = EvidenceStore(self.settings.evidence_path)
         self.policy = policy or self.settings.build_scope_policy()
         self.permissions = PermissionEngine(self.policy, self.approvals)
-        self.privacy = PrivacyVault()
+        self.privacy = PrivacyVault(session_prefix=self.settings.session_id)
+        self._internal = threading.local()
         if registry is None:
             self.registry = ToolRegistry()
             register_default_adapters(self.registry)
@@ -255,8 +257,7 @@ class CyberCoreService:
         try:
             params = adapter.input_model.model_validate(arguments or {})
         except ValidationError as exc:
-            return ToolRunResponse(
-                ok=False,
+            return self._safe_error_response(
                 tool=name,
                 error=ToolError(
                     code=ErrorCode.INVALID_INPUT,
@@ -439,8 +440,7 @@ class CyberCoreService:
                 for root in allowed_roots
             )
             if not active_policy.allow_all and not in_allowed_root:
-                return ToolRunResponse(
-                    ok=False,
+                return self._safe_error_response(
                     tool=name,
                     error=ToolError(
                         code=ErrorCode.SCOPE_DENIED,
@@ -448,6 +448,23 @@ class CyberCoreService:
                             f"Filesystem path '{raw_target}' is outside authorized allowed_paths."
                         ),
                         remediation="Configure CYBERCORE_ALLOWED_PATHS or scan within cwd.",
+                    ),
+                )
+            if (
+                name == "gitleaks"
+                and not getattr(params, "no_git", True)
+                and not (resolved_target / ".git").exists()
+            ):
+                return self._safe_error_response(
+                    tool=name,
+                    error=ToolError(
+                        code=ErrorCode.SCOPE_DENIED,
+                        message=(
+                            "Gitleaks git-history mode (no_git=False) requires scanning the "
+                            "repository root containing .git to avoid reading history outside "
+                            "allowed_paths."
+                        ),
+                        remediation="Set no_git=True or target the repository root.",
                     ),
                 )
 
@@ -647,6 +664,8 @@ class CyberCoreService:
             )
 
         parsed = adapter.parse_output(exec_result, params)
+        # Preserve raw parsed data for internal workflow chaining without leaking it in responses.
+        self._internal.last_raw_data = parsed.data
         resp_summary = parsed.summary
         resp_data = parsed.data
         resp_findings = parsed.findings
@@ -710,12 +729,15 @@ class CyberCoreService:
             stderr_ref=stderr_meta.ref if stderr_meta else None,
             truncated=truncated,
             limitations=resp_limitations,
-            error=err,
+            error=self._tokenize_error(err)
+            if err is not None and self.settings.privacy_mode == "tokenize"
+            else err,
         )
 
     def _tokenize_finding(self, finding: Finding) -> Finding:
         return finding.model_copy(
             update={
+                "rule_id": self.privacy.tokenize_text(finding.rule_id),
                 "title": self.privacy.tokenize_text(finding.title),
                 "target": (
                     self.privacy.tokenize_text(finding.target)
@@ -726,6 +748,31 @@ class CyberCoreService:
                 "evidence": self.privacy.tokenize_value(finding.evidence),
             }
         )
+
+    def _tokenize_error(self, error: ToolError) -> ToolError:
+        return error.model_copy(
+            update={
+                "message": self.privacy.tokenize_text(error.message),
+                "remediation": (
+                    self.privacy.tokenize_text(error.remediation)
+                    if error.remediation is not None
+                    else None
+                ),
+                "details": self.privacy.tokenize_value(error.details),
+            }
+        )
+
+    def _safe_error_response(
+        self,
+        *,
+        tool: str,
+        error: ToolError,
+        approval_id: str | None = None,
+    ) -> ToolRunResponse:
+        final_error = (
+            self._tokenize_error(error) if self.settings.privacy_mode == "tokenize" else error
+        )
+        return ToolRunResponse(ok=False, tool=tool, approval_id=approval_id, error=final_error)
 
     def _tokenize_record(self, rec: EvidenceRecord) -> EvidenceRecord:
         return rec.model_copy(
@@ -754,10 +801,8 @@ class CyberCoreService:
         return self._tokenize_record(rec) if self.settings.privacy_mode == "tokenize" else rec
 
     def read_output(self, ref: str, *, offset: int = 0, limit: int = 4000) -> dict[str, Any]:
-        page = self.outputs.read_page(ref, offset=offset, limit=limit)
-        if self.settings.privacy_mode == "tokenize" and isinstance(page.get("content"), str):
-            page["content"] = self.privacy.tokenize_text(page["content"])
-        return page
+        transform = self.privacy.tokenize_text if self.settings.privacy_mode == "tokenize" else None
+        return self.outputs.read_page(ref, offset=offset, limit=limit, transform=transform)
 
     def export_sarif(self, *, tool: str | None = None) -> dict[str, Any]:
         records = self.list_evidence(limit=10000, tool=tool)
