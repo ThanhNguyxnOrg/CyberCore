@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from pydantic import BaseModel, Field, field_validator
@@ -17,6 +18,16 @@ from cybercore.domain.models import (
 )
 from cybercore.runtime.local import ExecutionBackend
 from cybercore.sdk.adapter import ParsedToolOutput, ToolAdapter
+
+_MIN_GITLEAKS_VERSION = (8, 21, 3)
+_SEMVER_RE = re.compile(r"\bv?(\d+)\.(\d+)\.(\d+)\b")
+
+
+def _parse_semver(text: str) -> tuple[int, int, int] | None:
+    match = _SEMVER_RE.search(text)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 
 def redact_gitleaks_secrets(raw_stdout: str) -> str:
@@ -110,13 +121,38 @@ class GitleaksAdapter(ToolAdapter):
                 ),
                 remediation=self.install_hint(),
             )
-        version_line = next((ln.strip() for ln in res.stdout.splitlines() if ln.strip()), None)
+        combined = f"{res.stdout}\n{res.stderr}".strip()
+        parsed_ver = _parse_semver(combined)
+        if parsed_ver is None:
+            return ProbeResult(
+                tool=self.manifest.name,
+                available=False,
+                binary_path=base.binary_path,
+                reason=f"Could not parse Gitleaks version from output: {combined!r}",
+                remediation=(
+                    "Install Gitleaks >= 8.21.3 (required for --report-path - stdout JSON)."
+                ),
+            )
+        if parsed_ver < _MIN_GITLEAKS_VERSION:
+            ver_str = ".".join(str(p) for p in parsed_ver)
+            return ProbeResult(
+                tool=self.manifest.name,
+                available=False,
+                binary_path=base.binary_path,
+                version=ver_str,
+                reason=(
+                    f"Gitleaks {ver_str} is below minimum supported version 8.21.3 "
+                    "(required for --report-path - stdout JSON)."
+                ),
+                remediation="Upgrade Gitleaks to >= 8.21.3.",
+            )
+        ver_str = ".".join(str(p) for p in parsed_ver)
         return ProbeResult(
             tool=self.manifest.name,
             available=True,
             binary_path=base.binary_path,
-            version=version_line,
-            reason="Gitleaks binary detected.",
+            version=ver_str,
+            reason="Gitleaks binary verified.",
         )
 
     def build_command(self, params: BaseModel, binary_path: str | None = None) -> list[str]:
@@ -131,6 +167,7 @@ class GitleaksAdapter(ToolAdapter):
             "--report-path",
             "-",
             "--no-banner",
+            "--ignore-gitleaks-allow",
             "--redact",
             "--exit-code",
             "0",
@@ -169,19 +206,24 @@ class GitleaksAdapter(ToolAdapter):
         except json.JSONDecodeError as exc:
             return ParsedToolOutput(
                 summary=f"Failed to parse gitleaks JSON: {exc}",
-                data={"target": cfg.target, "count": 0},
+                data={"target": cfg.target, "count": 0, "parse_error": True},
                 limitations=["Malformed JSON output from gitleaks."],
             )
         if not isinstance(items, list):
             return ParsedToolOutput(
-                summary="Unexpected gitleaks JSON shape.",
-                data={"target": cfg.target, "count": 0},
+                summary="Unexpected gitleaks JSON shape (expected JSON array).",
+                data={"target": cfg.target, "count": 0, "parse_error": True},
+                limitations=["Unexpected non-list JSON report from gitleaks."],
             )
 
         findings: list[Finding] = []
         for item in items:
             if not isinstance(item, dict):
-                continue
+                return ParsedToolOutput(
+                    summary="Invalid non-object entry in gitleaks JSON report.",
+                    data={"target": cfg.target, "count": 0, "parse_error": True},
+                    limitations=["Gitleaks JSON array contained a non-object entry."],
+                )
             rule_id = str(item.get("RuleID") or "unknown")
             file_path = str(item.get("File") or cfg.target)
             findings.append(

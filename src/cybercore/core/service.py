@@ -526,8 +526,7 @@ class CyberCoreService:
                     reason=decision.reason,
                 )
                 created_approval_id = ticket.id
-            return ToolRunResponse(
-                ok=False,
+            return self._safe_error_response(
                 tool=name,
                 approval_id=created_approval_id,
                 error=ToolError(
@@ -706,18 +705,27 @@ class CyberCoreService:
             )
         )
 
-        ok = exec_result.exit_code == 0
-        err = (
-            None
-            if ok
-            else ToolError(
+        err: ToolError | None
+        if name == "gitleaks" and parsed.data.get("parse_error"):
+            ok = False
+            err = ToolError(
                 code=ErrorCode.EXECUTION_FAILED,
-                message=f"Tool '{name}' exited with code {exec_result.exit_code}.",
-                remediation=f"Inspect stderr with read_output(ref='{stderr_meta.ref}')."
-                if stderr_meta
-                else None,
+                message=parsed.summary,
+                remediation="Verify gitleaks >= 8.21.3 produced a valid JSON array report.",
             )
-        )
+        else:
+            ok = exec_result.exit_code == 0
+            err = (
+                None
+                if ok
+                else ToolError(
+                    code=ErrorCode.EXECUTION_FAILED,
+                    message=f"Tool '{name}' exited with code {exec_result.exit_code}.",
+                    remediation=f"Inspect stderr with read_output(ref='{stderr_meta.ref}')."
+                    if stderr_meta
+                    else None,
+                )
+            )
         return ToolRunResponse(
             ok=ok,
             tool=name,

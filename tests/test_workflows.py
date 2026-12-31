@@ -254,3 +254,72 @@ def test_cli_workflows_list_show_and_run(tmp_path: Path, monkeypatch: pytest.Mon
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_workflow_preserves_raw_chaining_data_under_privacy_mode(tmp_path: Path) -> None:
+    seen_targets: list[str] = []
+
+    class ChainInput(BaseModel):
+        target: str
+
+    class ChainAdapter(ToolAdapter):
+        manifest = ToolManifest(
+            name="chain_priv",
+            category="test",
+            summary="Chaining privacy test adapter",
+            risk_level=RiskLevel.READ_ONLY,
+            binary=None,
+            requires_target=True,
+        )
+        input_model = ChainInput
+
+        def build_command(self, params: BaseModel, binary_path: str | None = None) -> list[str]:
+            return []
+
+        def execute_in_process(self, params: BaseModel) -> ExecutionResult:
+            cfg = ChainInput.model_validate(params)
+            seen_targets.append(cfg.target)
+            return ExecutionResult(
+                exit_code=0,
+                stdout=json.dumps({"next_url": "http://10.9.8.7/api"}),
+                stderr="",
+                duration_ms=1,
+            )
+
+        def parse_output(self, result: ExecutionResult, params: BaseModel) -> ParsedToolOutput:
+            data = json.loads(result.stdout)
+            return ParsedToolOutput(summary=f"next={data['next_url']}", data=data)
+
+    reg = ToolRegistry()
+    reg.register(ChainAdapter())
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(
+            state_dir=tmp_path / "state",
+            privacy_mode="tokenize",
+            allow_all_targets=True,
+            allow_private_ips=True,
+        ),
+        registry=reg,
+    )
+    wf = WorkflowDefinition(
+        name="priv_chain",
+        steps=[
+            WorkflowStep(
+                id="first",
+                tool="chain_priv",
+                arguments={"target": "http://10.1.2.3/"},
+            ),
+            WorkflowStep(
+                id="second",
+                tool="chain_priv",
+                arguments={"target": "{{ steps.first.data.next_url }}"},
+            ),
+        ],
+    )
+    res = WorkflowRunner(svc).run(wf)
+    assert res.ok
+    assert seen_targets == ["http://10.1.2.3/", "http://10.9.8.7/api"]
+    public_blob = json.dumps(res.model_dump(mode="json"))
+    assert "10.9.8.7" not in public_blob
+    assert "10.1.2.3" not in public_blob
+    assert "IP_PRIV_" in public_blob

@@ -355,3 +355,68 @@ def test_gitleaks_probe_failure_empty_nonzero_suppression_warning_and_git_subdir
     assert not sub_resp.ok
     assert sub_resp.error is not None
     assert sub_resp.error.code == ErrorCode.SCOPE_DENIED
+
+
+def test_gitleaks_ignore_allow_flag_version_gate_and_malformed_json_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = GitleaksAdapter()
+    cmd = adapter.build_command(GitleaksInput(target="."), binary_path="gitleaks")
+    assert "--ignore-gitleaks-allow" in cmd
+
+    monkeypatch.setattr(adapter, "resolve_binary", lambda: "/usr/bin/gitleaks")
+
+    def make_backend(out: str) -> object:
+        return type(
+            "VerBackend",
+            (),
+            {
+                "execute": lambda self, c, timeout_seconds=10, cwd=None: ExecutionResult(
+                    exit_code=0, stdout=out, stderr="", duration_ms=1
+                )
+            },
+        )()
+
+    assert not adapter.probe(make_backend("v8.21.2")).available  # type: ignore[arg-type]
+    assert adapter.probe(make_backend("v8.21.3")).available  # type: ignore[arg-type]
+    assert not adapter.probe(make_backend("unknown-version")).available  # type: ignore[arg-type]
+
+    # Non-list JSON and non-object entries must fail closed at service level (ok=False).
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(
+        adapter,
+        "probe",
+        lambda backend: ProbeResult(tool="gitleaks", available=True, binary_path="gitleaks"),
+    )
+    reg = ToolRegistry()
+    reg.register(adapter)
+    for bad_payload in ('{"unexpected": true}', '["not-an-object"]'):
+        svc = CyberCoreService(
+            settings=CyberCoreSettings(state_dir=tmp_path / "state"),
+            registry=reg,
+            backend=_FakeBackend(bad_payload),
+            policy=ScopePolicy(allowed_paths=[str(repo)]),
+        )
+        resp = svc.run_tool("gitleaks", {"target": str(repo)})
+        assert not resp.ok
+        assert resp.error is not None
+        assert resp.error.code == ErrorCode.EXECUTION_FAILED
+
+
+def test_privacy_mode_tokenizes_policy_denial_errors(tmp_path: Path) -> None:
+    svc = CyberCoreService(
+        settings=CyberCoreSettings(
+            state_dir=tmp_path / "state",
+            privacy_mode="tokenize",
+            allow_all_targets=True,
+            allow_private_ips=False,
+        )
+    )
+    denied = svc.run_tool("http_probe", {"target": "http://10.88.77.66/"})
+    assert not denied.ok
+    assert denied.error is not None
+    assert denied.error.code == ErrorCode.SCOPE_DENIED
+    blob = json.dumps(denied.model_dump(mode="json"))
+    assert "10.88.77.66" not in blob
+    assert "IP_PRIV_" in blob
