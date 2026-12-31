@@ -85,6 +85,15 @@ def test_nuclei_validation_sarif_and_config_bound_approval(
         NucleiInput(target="https://a.example.com,https://b.example.com", templates=["t.yaml"])
     with pytest.raises(ValidationError):
         NucleiInput(target="https://a.example.com https://b.example.com", templates=["t.yaml"])
+    # Callers cannot opt out of -disable-redirects.
+    with pytest.raises(ValidationError):
+        NucleiInput.model_validate(
+            {
+                "target": "https://example.com",
+                "templates": ["t.yaml"],
+                "disable_redirects": False,
+            }
+        )
 
     tpl_dir = tmp_path / "templates"
     tpl_dir.mkdir()

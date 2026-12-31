@@ -7,7 +7,7 @@ import re
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cybercore.domain.models import (
     ExecutionResult,
@@ -33,6 +33,8 @@ _SEVERITY_MAP: dict[str, Severity] = {
 class NucleiInput(BaseModel):
     """Input schema for approval-gated ProjectDiscovery Nuclei scans."""
 
+    model_config = ConfigDict(extra="forbid")
+
     target: str = Field(description="Single target URL or hostname within authorized scope.")
     templates: list[str] = Field(
         min_length=1,
@@ -50,10 +52,6 @@ class NucleiInput(BaseModel):
     disable_interactsh: bool = Field(
         default=True,
         description="Disable external OAST/Interactsh callbacks by default.",
-    )
-    disable_redirects: bool = Field(
-        default=True,
-        description="Disable HTTP redirects inside templates so scope cannot be bypassed.",
     )
 
     @field_validator("target")
@@ -167,8 +165,7 @@ class NucleiAdapter(ToolAdapter):
         ]
         if cfg.disable_interactsh:
             cmd.append("-no-interactsh")
-        if cfg.disable_redirects:
-            cmd.append("-disable-redirects")
+        cmd.append("-disable-redirects")
         if cfg.templates:
             for tpl in cfg.templates:
                 cmd.extend(["-t", tpl])
