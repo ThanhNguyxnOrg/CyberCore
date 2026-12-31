@@ -1,8 +1,16 @@
-import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
-from cybercore.domain.models import ApprovalStatus, ErrorCode, RiskLevel, ScopePolicy, ToolManifest
+from cybercore.domain.models import (
+    ApprovalStatus,
+    ErrorCode,
+    RiskLevel,
+    ScopePolicy,
+    ToolManifest,
+    utc_now,
+)
 from cybercore.policy.engine import (
     ApprovalStore,
     PermissionEngine,
@@ -150,31 +158,40 @@ def test_approval_store_concurrent_consume_allows_exactly_one_winner(tmp_path: P
 def test_expired_approval_ticket_fails_closed(tmp_path: Path) -> None:
     store = ApprovalStore(tmp_path / "approvals.db", ttl_seconds=1)
     args = {"target": "example.com", "timeout_seconds": 30}
-    ticket = store.create(
-        tool="sample",
-        target="example.com",
-        risk_level=RiskLevel.INTRUSIVE,
-        arguments=args,
-        reason="test ttl",
-        ttl_seconds=1,
-    )
-    assert store.decide(ticket.id, approve=True) is not None
-    time.sleep(1.1)
-    fetched = store.get(ticket.id)
-    assert fetched is not None
-    assert fetched.status == ApprovalStatus.EXPIRED
-    engine = PermissionEngine(
-        ScopePolicy(allow_all=True, allow_private_ips=True, max_auto_risk=RiskLevel.ACTIVE_RECON),
-        store,
-    )
-    dec = engine.evaluate(
-        _manifest(RiskLevel.INTRUSIVE),
-        target="example.com",
-        canonical_arguments=args,
-        approval_id=ticket.id,
-    )
-    assert not dec.allowed
-    assert store.consume(ticket.id) is None
+    created_at = utc_now()
+
+    with patch("cybercore.policy.engine.utc_now", return_value=created_at):
+        ticket = store.create(
+            tool="sample",
+            target="example.com",
+            risk_level=RiskLevel.INTRUSIVE,
+            arguments=args,
+            reason="test ttl",
+            ttl_seconds=1,
+        )
+        assert store.decide(ticket.id, approve=True) is not None
+
+    expired_at = created_at + timedelta(seconds=2)
+    with patch("cybercore.policy.engine.utc_now", return_value=expired_at):
+        fetched = store.get(ticket.id)
+        assert fetched is not None
+        assert fetched.status == ApprovalStatus.EXPIRED
+        engine = PermissionEngine(
+            ScopePolicy(
+                allow_all=True,
+                allow_private_ips=True,
+                max_auto_risk=RiskLevel.ACTIVE_RECON,
+            ),
+            store,
+        )
+        dec = engine.evaluate(
+            _manifest(RiskLevel.INTRUSIVE),
+            target="example.com",
+            canonical_arguments=args,
+            approval_id=ticket.id,
+        )
+        assert not dec.allowed
+        assert store.consume(ticket.id) is None
 
 
 def test_unsafe_argument_rejected() -> None:

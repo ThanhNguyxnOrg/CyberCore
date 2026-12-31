@@ -1,0 +1,211 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: release verification (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Set up Python
+        run: uv python install ${{ matrix.python-version }}
+      - name: Install locked dependencies
+        run: uv sync --locked --dev
+      - name: Lint (ruff)
+        run: uv run ruff check src tests
+      - name: Format check (ruff)
+        run: uv run ruff format --check src tests
+      - name: Type check (mypy)
+        run: uv run mypy src/cybercore
+      - name: Security check (bandit)
+        run: uv run bandit -r src/cybercore -ll
+      - name: Tests (pytest)
+        run: uv run pytest
+
+  publish:
+    name: Build and publish release artifacts
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      attestations: write
+      artifact-metadata: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v7
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Validate version and main ancestry
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          python - <<'PY'
+          import ast
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
+          expected = str(project["version"])
+          actual = os.environ["RELEASE_TAG"].removeprefix("v")
+          if actual != expected:
+              raise SystemExit(f"Tag v{actual} does not match pyproject.toml version {expected}")
+
+          package = ast.parse(Path("src/cybercore/__init__.py").read_text(encoding="utf-8"))
+          package_version = None
+          for node in package.body:
+              if isinstance(node, ast.Assign) and any(
+                  isinstance(target, ast.Name) and target.id == "__version__"
+                  for target in node.targets
+              ):
+                  package_version = ast.literal_eval(node.value)
+                  break
+          if package_version != expected:
+              raise SystemExit(
+                  f"src/cybercore/__init__.py version {package_version!r} "
+                  f"does not match project version {expected}"
+              )
+
+          config = Path("src/cybercore/core/config.py").read_text(encoding="utf-8")
+          image_match = re.search(
+              r'docker_image:\s*str\s*=\s*"ghcr\.io/thanhnguyxnorg/'
+              r'cybercore-worker:([^"]+)"',
+              config,
+          )
+          if not image_match or image_match.group(1) != expected:
+              actual_image = image_match.group(1) if image_match else "not found"
+              raise SystemExit(
+                  f"Default worker image tag {actual_image!r} does not match project version "
+                  f"{expected}"
+              )
+
+          print(f"Validated v{expected}, package version, worker image default, and main ancestry")
+          PY
+
+      - name: Build wheel and source distribution
+        run: uv build --out-dir dist
+
+      - name: Verify wheel contains built-in workflows
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          wheels = list(Path("dist").glob("*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"Expected exactly one wheel, found {len(wheels)}")
+          with ZipFile(wheels[0]) as wheel:
+              workflows = [
+                  name for name in wheel.namelist()
+                  if name.startswith("cybercore/workflows/builtin/")
+                  and name.endswith((".yaml", ".yml"))
+              ]
+          if not workflows:
+              raise SystemExit("The wheel does not contain built-in YAML workflows")
+          print("\\n".join(workflows))
+          PY
+
+      - name: Smoke-test installed wheel
+        run: |
+          uv venv .release-venv
+          uv pip install --python .release-venv/bin/python dist/*.whl
+          .release-venv/bin/python - <<'PY'
+          import cybercore
+          from cybercore.workflows.engine import WorkflowRegistry
+
+          workflows = WorkflowRegistry().list_workflows()
+          if not workflows:
+              raise SystemExit("Installed wheel cannot discover built-in workflows")
+          print(f"CyberCore {cybercore.__version__}: {len(workflows)} built-in workflows")
+          PY
+
+      - name: Generate release checksums
+        run: |
+          cd dist
+          sha256sum *.whl *.tar.gz > SHA256SUMS
+
+      - name: Attest Python release artifacts
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/*.whl
+            dist/*.tar.gz
+          show-summary: true
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Docker metadata
+        id: docker_meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/thanhnguyxnorg/cybercore-worker
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish multi-platform worker image
+        id: worker
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.worker
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.docker_meta.outputs.tags }}
+          labels: ${{ steps.docker_meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Attest worker image
+        uses: actions/attest@v4
+        with:
+          subject-name: ghcr.io/thanhnguyxnorg/cybercore-worker
+          subject-digest: ${{ steps.worker.outputs.digest }}
+          push-to-registry: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS
