@@ -107,6 +107,7 @@ class ScopePolicy(BaseModel):
     allow_all: bool = False
     allowed_hosts: list[str] = Field(default_factory=list)
     allowed_cidrs: list[str] = Field(default_factory=list)
+    allowed_paths: list[str] = Field(default_factory=list)
     denied_hosts: list[str] = Field(default_factory=list)
     max_auto_risk: RiskLevel = RiskLevel.ACTIVE_RECON
     require_approval_above: RiskLevel | None = RiskLevel.ACTIVE_RECON

@@ -25,6 +25,7 @@ class CyberCoreSettings(BaseSettings):
     allow_private_ips: bool = False
     allowed_hosts: list[str] = Field(default_factory=list)
     allowed_cidrs: list[str] = Field(default_factory=list)
+    allowed_paths: list[str] = Field(default_factory=list)
     denied_hosts: list[str] = Field(default_factory=list)
     max_auto_risk: RiskLevel = RiskLevel.ACTIVE_RECON
     backend: Literal["local", "docker"] = "local"
@@ -53,6 +54,7 @@ class CyberCoreSettings(BaseSettings):
             allow_private_ips=self.allow_private_ips,
             allowed_hosts=list(self.allowed_hosts),
             allowed_cidrs=list(self.allowed_cidrs),
+            allowed_paths=list(self.allowed_paths),
             denied_hosts=list(self.denied_hosts),
             max_auto_risk=self.max_auto_risk,
         )

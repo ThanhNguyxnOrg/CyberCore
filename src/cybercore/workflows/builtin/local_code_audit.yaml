@@ -1,0 +1,14 @@
+name: local_code_audit
+version: "0.1.0"
+description: Read-only Trivy filesystem scan restricted to ScopePolicy.allowed_paths.
+inputs:
+  target: "."
+steps:
+  - id: fs_scan
+    tool: trivy
+    arguments:
+      target: "{{ inputs.target }}"
+      scan_type: "fs"
+      scanners:
+        - vuln
+        - misconfig

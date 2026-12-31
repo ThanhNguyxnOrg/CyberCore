@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import platform
+import shutil
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
 from cybercore import __version__
 from cybercore.adapters import register_default_adapters
+from cybercore.adapters.trivy import redact_trivy_secrets
 from cybercore.core.config import CyberCoreSettings
 from cybercore.core.registry import ToolRegistry
 from cybercore.domain.models import (
@@ -29,6 +34,124 @@ from cybercore.runtime.docker import DockerSandboxBackend, SandboxConfig
 from cybercore.runtime.local import ExecutionBackend, LocalProcessBackend
 from cybercore.workflows.engine import WorkflowRegistry, WorkflowRunner
 from cybercore.workflows.models import WorkflowDefinition, WorkflowRunResult
+
+
+def _extract_image_registry_host(image_ref: str) -> str:
+    """Extract registry hostname from an image reference, defaulting to Docker Hub."""
+    ref = image_ref.strip().split("@", 1)[0]
+    first_segment = ref.split("/", 1)[0]
+    if "/" in ref and (
+        "." in first_segment or ":" in first_segment or first_segment == "localhost"
+    ):
+        return first_segment
+    return "index.docker.io"
+
+
+def _hash_local_nuclei_templates(templates: list[str]) -> dict[str, str]:
+    """Require and SHA-256 hash every declared local Nuclei YAML template file/directory."""
+    if not templates:
+        raise ValueError("Nuclei requires at least one explicit local template path.")
+    digests: dict[str, str] = {}
+    for tpl in templates:
+        try:
+            path = Path(tpl).resolve()
+            if not path.exists():
+                raise ValueError(f"Nuclei template path does not exist: '{tpl}'.")
+            if path.is_file():
+                if path.suffix.lower() not in {".yaml", ".yml"}:
+                    raise ValueError(
+                        "Nuclei template must be a .yaml/.yml file "
+                        f"(list indirection disallowed): '{tpl}'."
+                    )
+                digests[tpl] = hashlib.sha256(path.read_bytes()).hexdigest()
+            elif path.is_dir():
+                files = sorted(
+                    p
+                    for p in path.rglob("*")
+                    if p.is_file() and p.suffix.lower() in {".yaml", ".yml"}
+                )
+                if not files:
+                    raise ValueError(f"Nuclei template directory has no YAML files: '{tpl}'.")
+                h = hashlib.sha256()
+                for child in files:
+                    h.update(child.relative_to(path).as_posix().encode("utf-8"))
+                    h.update(child.read_bytes())
+                digests[tpl] = h.hexdigest()
+            else:
+                raise ValueError(
+                    f"Nuclei template path is not a regular file or directory: '{tpl}'."
+                )
+        except OSError as exc:
+            raise ValueError(f"Failed to read Nuclei template '{tpl}': {exc}") from exc
+    return digests
+
+
+def _snapshot_nuclei_templates(
+    templates: list[str],
+    expected_digests: dict[str, str],
+    snapshot_root: Path,
+) -> list[str]:
+    """Copy approved local templates into an immutable temp snapshot and verify exact hashes."""
+    snapshot_paths: list[str] = []
+    for idx, tpl in enumerate(templates):
+        try:
+            src = Path(tpl).resolve()
+            if not src.exists():
+                raise ValueError(f"Nuclei template vanished before snapshot: '{tpl}'.")
+            dest_base = snapshot_root / f"tpl_{idx}"
+            if src.is_file():
+                if src.suffix.lower() not in {".yaml", ".yml"}:
+                    raise ValueError(f"Disallowed non-YAML Nuclei template: '{tpl}'.")
+                dest_base.mkdir(parents=True, exist_ok=True)
+                dest_file = dest_base / src.name
+                shutil.copyfile(src, dest_file)
+                actual = hashlib.sha256(dest_file.read_bytes()).hexdigest()
+                snapshot_paths.append(str(dest_file))
+            elif src.is_dir():
+                files = sorted(
+                    p
+                    for p in src.rglob("*")
+                    if p.is_file() and p.suffix.lower() in {".yaml", ".yml"}
+                )
+                if not files:
+                    raise ValueError(f"Nuclei template directory has no YAML files: '{tpl}'.")
+                h = hashlib.sha256()
+                for child in files:
+                    rel = child.relative_to(src)
+                    dest_file = dest_base / rel
+                    dest_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(child, dest_file)
+                    h.update(rel.as_posix().encode("utf-8"))
+                    h.update(dest_file.read_bytes())
+                actual = h.hexdigest()
+                snapshot_paths.append(str(dest_base))
+            else:
+                raise ValueError(f"Nuclei template path is not a file or directory: '{tpl}'.")
+        except OSError as exc:
+            raise ValueError(f"Failed to snapshot Nuclei template '{tpl}': {exc}") from exc
+
+        if actual != expected_digests.get(tpl):
+            raise ValueError(
+                f"Nuclei template '{tpl}' changed between approval and execution snapshot."
+            )
+    return snapshot_paths
+
+
+def _replace_nuclei_template_args(command: list[str], snapshot_paths: list[str]) -> list[str]:
+    """Replace each ``-t <path>`` pair with its verified immutable snapshot path."""
+    out: list[str] = []
+    idx = 0
+    tpl_idx = 0
+    while idx < len(command):
+        arg = command[idx]
+        if arg == "-t" and idx + 1 < len(command) and tpl_idx < len(snapshot_paths):
+            out.extend(["-t", snapshot_paths[tpl_idx]])
+            tpl_idx += 1
+            idx += 2
+            continue
+        out.append(arg)
+        idx += 1
+    return out
 
 
 class CyberCoreService:
@@ -161,6 +284,54 @@ class CyberCoreService:
                 ),
             )
 
+        # Fail closed when host files/templates are not automatically bind-mounted into Docker.
+        if is_docker and name == "trivy" and getattr(params, "scan_type", None) == "fs":
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=ErrorCode.RISK_DENIED,
+                    message=(
+                        "Trivy filesystem scans cannot run automatically in DockerSandboxBackend "
+                        "because host repository paths are not bind-mounted into the worker."
+                    ),
+                    remediation="Run trivy fs with CYBERCORE_BACKEND=local.",
+                ),
+            )
+        if (
+            is_docker
+            and name == "trivy"
+            and getattr(params, "scan_type", None) == "image"
+            and self.settings.docker_network_mode == "none"
+        ):
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=ErrorCode.RISK_DENIED,
+                    message=(
+                        "Trivy image scans cannot run in DockerSandboxBackend with "
+                        "network_mode='none' because registry access and vulnerability DB "
+                        "downloads are disabled."
+                    ),
+                    remediation="Run trivy image with CYBERCORE_BACKEND=local.",
+                ),
+            )
+        if is_docker and name == "nuclei":
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=ErrorCode.RISK_DENIED,
+                    message=(
+                        "Nuclei local template scans cannot run automatically in "
+                        "DockerSandboxBackend because approved host templates are not "
+                        "bind-mounted into the worker container."
+                    ),
+                    remediation="Run nuclei with CYBERCORE_BACKEND=local.",
+                ),
+            )
+
         # Under Docker, resolve external binaries by container-side name (never Windows host path).
         if is_docker:
             command_binary: str | None = adapter.manifest.binary
@@ -220,10 +391,70 @@ class CyberCoreService:
                     remediation="Pass timeout_seconds between 1 and 3600.",
                 ),
             )
-        canonical_args = {
+        canonical_args: dict[str, Any] = {
             "arguments": params.model_dump(mode="json"),
             "timeout_seconds": timeout,
         }
+        if name == "nuclei":
+            try:
+                template_digests = _hash_local_nuclei_templates(getattr(params, "templates", []))
+            except ValueError as exc:
+                return ToolRunResponse(
+                    ok=False,
+                    tool=name,
+                    error=ToolError(
+                        code=ErrorCode.INVALID_INPUT,
+                        message=str(exc),
+                        remediation="Provide existing local template file/directory paths.",
+                    ),
+                )
+            canonical_args["template_digests"] = template_digests
+        if name == "trivy" and getattr(params, "scan_type", None) == "fs":
+            raw_target = str(getattr(params, "target", ""))
+            resolved_target = Path(raw_target).resolve()
+            allowed_roots = (
+                [Path(p).resolve() for p in active_policy.allowed_paths]
+                if active_policy.allowed_paths
+                else [Path.cwd().resolve()]
+            )
+            in_allowed_root = any(
+                resolved_target == root or resolved_target.is_relative_to(root)
+                for root in allowed_roots
+            )
+            if not active_policy.allow_all and not in_allowed_root:
+                return ToolRunResponse(
+                    ok=False,
+                    tool=name,
+                    error=ToolError(
+                        code=ErrorCode.SCOPE_DENIED,
+                        message=(
+                            f"Filesystem path '{raw_target}' is outside authorized allowed_paths."
+                        ),
+                        remediation="Configure CYBERCORE_ALLOWED_PATHS or scan within cwd.",
+                    ),
+                )
+
+        if name == "trivy" and getattr(params, "scan_type", None) == "image":
+            registry_host = _extract_image_registry_host(str(getattr(params, "target", "")))
+            registry_decision = engine.evaluate(
+                adapter.manifest.model_copy(update={"requires_target": True}),
+                target=registry_host,
+                arguments=command[1:] if len(command) > 1 else None,
+            )
+            if not registry_decision.allowed:
+                return ToolRunResponse(
+                    ok=False,
+                    tool=name,
+                    error=ToolError(
+                        code=registry_decision.code or ErrorCode.SCOPE_DENIED,
+                        message=(
+                            f"Container registry host '{registry_host}' denied by ScopePolicy: "
+                            f"{registry_decision.reason}"
+                        ),
+                        remediation=registry_decision.remediation,
+                    ),
+                )
+
         # External redirect following cannot be re-checked against ScopePolicy per hop.
         if (
             not active_policy.allow_all
@@ -293,13 +524,48 @@ class CyberCoreService:
                     ),
                 )
 
-        in_process = adapter.execute_in_process(params)
-        if in_process is not None:
-            exec_result = in_process
+        if name == "nuclei":
+            expected_digests = canonical_args.get("template_digests")
+            if not isinstance(expected_digests, dict):
+                return ToolRunResponse(
+                    ok=False,
+                    tool=name,
+                    error=ToolError(
+                        code=ErrorCode.APPROVAL_REQUIRED,
+                        message="Missing approved Nuclei template digests.",
+                        remediation="Request and approve a fresh ticket for the template.",
+                    ),
+                )
+            with tempfile.TemporaryDirectory(prefix="cybercore-nuclei-tpl-") as tmp_dir:
+                try:
+                    snap_paths = _snapshot_nuclei_templates(
+                        getattr(params, "templates", []),
+                        expected_digests,
+                        Path(tmp_dir),
+                    )
+                except ValueError as exc:
+                    return ToolRunResponse(
+                        ok=False,
+                        tool=name,
+                        error=ToolError(
+                            code=ErrorCode.APPROVAL_REQUIRED,
+                            message=str(exc),
+                            remediation="Request and approve a fresh ticket for the template.",
+                        ),
+                    )
+                snap_command = _replace_nuclei_template_args(command, snap_paths)
+                exec_result = self.backend.execute(snap_command, timeout_seconds=timeout)
         else:
-            exec_result = self.backend.execute(command, timeout_seconds=timeout)
+            in_process = adapter.execute_in_process(params)
+            if in_process is not None:
+                exec_result = in_process
+            else:
+                exec_result = self.backend.execute(command, timeout_seconds=timeout)
 
-        stdout_meta = self.outputs.put(exec_result.stdout, suffix="out.txt")
+        persisted_stdout = (
+            redact_trivy_secrets(exec_result.stdout) if name == "trivy" else exec_result.stdout
+        )
+        stdout_meta = self.outputs.put(persisted_stdout, suffix="out.txt")
         stderr_meta = (
             self.outputs.put(exec_result.stderr, suffix="err.txt") if exec_result.stderr else None
         )

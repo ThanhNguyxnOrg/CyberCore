@@ -1,0 +1,19 @@
+name: subdomain_enum
+version: "0.1.0"
+description: Passive subdomain discovery with Subfinder followed by scope-checked pd_httpx probing for every discovered host.
+inputs:
+  target: "example.com"
+steps:
+  - id: discover
+    tool: subfinder
+    arguments:
+      target: "{{ inputs.target }}"
+  - id: probe_discovered
+    tool: pd_httpx
+    when: on_success
+    for_each: "{{ steps.discover.data.hosts }}"
+    continue_on_error: true
+    arguments:
+      # CyberCoreService re-validates every discovered host against ScopePolicy before probing.
+      target: "{{ item }}"
+      follow_redirects: false

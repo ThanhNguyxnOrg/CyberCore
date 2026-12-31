@@ -28,6 +28,7 @@ def test_sandbox_config_hardened_defaults_and_args() -> None:
     assert "--memory" in argv and "512m" in argv
     assert "--pids-limit" in argv and "128" in argv
     assert "--network" in argv and "none" in argv
+    assert "HOME=/tmp" in argv
 
 
 @pytest.mark.parametrize("bad_user", ["0", "0:0", "root", "root:root"])

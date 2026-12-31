@@ -17,7 +17,7 @@ def test_cli_tools_and_doctor_json() -> None:
     res_tools = runner.invoke(app, ["tools", "--json"])
     assert res_tools.exit_code == 0
     names = {item["name"] for item in json.loads(res_tools.stdout)}
-    assert names == {"http_probe", "nmap", "pd_httpx"}
+    assert names == {"http_probe", "nmap", "pd_httpx", "subfinder", "nuclei", "trivy"}
 
     res_doctor = runner.invoke(app, ["doctor", "--json"])
     assert res_doctor.exit_code == 0

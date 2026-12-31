@@ -189,6 +189,27 @@ def test_workflow_blocks_out_of_scope_step_and_skips_downstream(tmp_path: Path) 
     assert res.steps[0].status == StepStatus.BLOCKED
 
 
+def test_workflow_for_each_enforces_max_items_budget(tmp_path: Path) -> None:
+    svc = CyberCoreService(settings=CyberCoreSettings(state_dir=tmp_path / "state"))
+    wf = WorkflowDefinition(
+        name="fanout_cap",
+        inputs={"hosts": ["a.example.com", "b.example.com", "c.example.com"]},
+        steps=[
+            WorkflowStep(
+                id="probe_all",
+                tool="http_probe",
+                for_each="{{ inputs.hosts }}",
+                max_items=2,
+                arguments={"target": "https://{{ item }}"},
+            )
+        ],
+    )
+    res = WorkflowRunner(svc).run(wf)
+    assert not res.ok
+    assert res.failed_steps == 1
+    assert "max_items=2" in (res.steps[0].error_message or "")
+
+
 def test_cli_workflows_list_show_and_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CYBERCORE_ALLOW_PRIVATE_IPS", "true")
     list_res = runner.invoke(app, ["workflows", "list", "--json"])

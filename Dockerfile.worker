@@ -1,11 +1,31 @@
-# Stage 1: build pinned ProjectDiscovery httpx reproducibly (amd64/arm64).
+# Stage 1: build pinned ProjectDiscovery CLI binaries reproducibly (amd64/arm64).
 FROM golang:1.27-bookworm AS pd_builder
 ENV CGO_ENABLED=0
-RUN go install -v github.com/projectdiscovery/httpx/cmd/httpx@v1.13.1
+RUN go install -v github.com/projectdiscovery/httpx/cmd/httpx@v1.13.1 \
+    && go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@v2.17.0 \
+    && go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@v3.11.1
 
-# Stage 2: minimal non-root worker image for CyberCore's opt-in DockerSandboxBackend.
+# Stage 2: download pinned Aqua Trivy release binary (amd64/arm64).
+FROM debian:bookworm-slim AS trivy_fetcher
+ARG TARGETARCH
+ARG TRIVY_VERSION=0.77.0
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl tar \
+    && rm -rf /var/lib/apt/lists/* \
+    && ARCH="$(case "${TARGETARCH}" in amd64) echo "64bit" ;; arm64) echo "ARM64" ;; *) echo "64bit" ;; esac)" \
+    && curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-${ARCH}.tar.gz" \
+        -o /tmp/trivy.tar.gz \
+    && tar -xzf /tmp/trivy.tar.gz -C /usr/local/bin trivy \
+    && rm -f /tmp/trivy.tar.gz
+
+# Stage 3: minimal non-root worker image for CyberCore's opt-in DockerSandboxBackend.
 # Never mount docker.sock or grant NET_ADMIN/CAP_SYS_ADMIN to this container.
 FROM python:3.12-slim
+ENV HOME=/tmp \
+    XDG_CONFIG_HOME=/tmp/.config \
+    XDG_CACHE_HOME=/tmp/.cache \
+    XDG_DATA_HOME=/tmp/.local/share
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates nmap \
     && rm -rf /var/lib/apt/lists/* \
@@ -13,6 +33,9 @@ RUN apt-get update \
     && useradd --uid 65532 --gid 65532 --no-create-home --shell /usr/sbin/nologin cybercore
 
 COPY --from=pd_builder /go/bin/httpx /usr/local/bin/httpx
+COPY --from=pd_builder /go/bin/subfinder /usr/local/bin/subfinder
+COPY --from=pd_builder /go/bin/nuclei /usr/local/bin/nuclei
+COPY --from=trivy_fetcher /usr/local/bin/trivy /usr/local/bin/trivy
 
 USER 65532:65532
 WORKDIR /tmp
