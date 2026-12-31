@@ -29,15 +29,31 @@ _SEVERITY_MAP: dict[str, Severity] = {
 }
 
 
+def _redact_code_lines(obj: dict[str, object]) -> None:
+    code = obj.get("Code")
+    if not isinstance(code, dict):
+        return
+    lines = code.get("Lines")
+    if not isinstance(lines, list):
+        return
+    for line in lines:
+        if not isinstance(line, dict):
+            continue
+        if "Content" in line:
+            line["Content"] = "[REDACTED]"
+        if "Highlighted" in line:
+            line["Highlighted"] = "[REDACTED]"
+
+
 def redact_trivy_secrets(raw_stdout: str) -> str:
-    """Redact plaintext secret values (Match and Code.Lines) before persisting to OutputStore."""
+    """Redact plaintext secrets and embedded code lines before persisting to OutputStore."""
     stripped = raw_stdout.strip()
-    if not stripped or "Secrets" not in stripped:
+    if not stripped or ("Secrets" not in stripped and "CauseMetadata" not in stripped):
         return raw_stdout
     try:
         report = json.loads(stripped)
     except json.JSONDecodeError:
-        return "[REDACTED: non-JSON Trivy output contained potential secret field]"
+        return "[REDACTED: non-JSON Trivy output contained potential secret or source snippet]"
     if not isinstance(report, dict):
         return raw_stdout
     results = report.get("Results")
@@ -52,17 +68,15 @@ def redact_trivy_secrets(raw_stdout: str) -> str:
                         continue
                     if "Match" in secret:
                         secret["Match"] = "[REDACTED]"
-                    code = secret.get("Code")
-                    if isinstance(code, dict):
-                        lines = code.get("Lines")
-                        if isinstance(lines, list):
-                            for line in lines:
-                                if not isinstance(line, dict):
-                                    continue
-                                if "Content" in line:
-                                    line["Content"] = "[REDACTED]"
-                                if "Highlighted" in line:
-                                    line["Highlighted"] = "[REDACTED]"
+                    _redact_code_lines(secret)
+            misconfigs = res_item.get("Misconfigurations")
+            if isinstance(misconfigs, list):
+                for mis in misconfigs:
+                    if not isinstance(mis, dict):
+                        continue
+                    cause = mis.get("CauseMetadata")
+                    if isinstance(cause, dict):
+                        _redact_code_lines(cause)
     return json.dumps(report)
 
 

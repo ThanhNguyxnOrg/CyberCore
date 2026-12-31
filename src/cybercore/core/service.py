@@ -211,10 +211,26 @@ class CyberCoreService:
                         "Trivy filesystem scans cannot run automatically in DockerSandboxBackend "
                         "because host repository paths are not bind-mounted into the worker."
                     ),
-                    remediation=(
-                        "Run trivy fs with CYBERCORE_BACKEND=local, or scan a container image "
-                        "with scan_type='image'."
+                    remediation="Run trivy fs with CYBERCORE_BACKEND=local.",
+                ),
+            )
+        if (
+            is_docker
+            and name == "trivy"
+            and getattr(params, "scan_type", None) == "image"
+            and self.settings.docker_network_mode == "none"
+        ):
+            return ToolRunResponse(
+                ok=False,
+                tool=name,
+                error=ToolError(
+                    code=ErrorCode.RISK_DENIED,
+                    message=(
+                        "Trivy image scans cannot run in DockerSandboxBackend with "
+                        "network_mode='none' because registry access and vulnerability DB "
+                        "downloads are disabled."
                     ),
+                    remediation="Run trivy image with CYBERCORE_BACKEND=local.",
                 ),
             )
         if is_docker and name == "nuclei":
@@ -421,6 +437,31 @@ class CyberCoreService:
                             "or does not match exact execution parameters."
                         ),
                         remediation="Request and approve a fresh ticket for this execution.",
+                    ),
+                )
+
+        if name == "nuclei":
+            # Re-hash local templates right before execution to narrow approval TOCTOU window.
+            try:
+                latest_digests = _hash_local_nuclei_templates(getattr(params, "templates", []))
+            except ValueError as exc:
+                return ToolRunResponse(
+                    ok=False,
+                    tool=name,
+                    error=ToolError(
+                        code=ErrorCode.APPROVAL_REQUIRED,
+                        message=f"Nuclei template changed or vanished before execution: {exc}",
+                        remediation="Request and approve a fresh ticket for the updated template.",
+                    ),
+                )
+            if latest_digests != canonical_args.get("template_digests"):
+                return ToolRunResponse(
+                    ok=False,
+                    tool=name,
+                    error=ToolError(
+                        code=ErrorCode.APPROVAL_REQUIRED,
+                        message="Nuclei template content changed after approval check.",
+                        remediation="Request and approve a fresh ticket for the updated template.",
                     ),
                 )
 

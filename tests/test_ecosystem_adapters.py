@@ -247,6 +247,17 @@ def test_trivy_parsing_and_allowed_paths_enforcement(
                             "Severity": "HIGH",
                             "Title": "Root user",
                             "Status": "FAIL",
+                            "CauseMetadata": {
+                                "Code": {
+                                    "Lines": [
+                                        {
+                                            "Number": 1,
+                                            "Content": "ENV DB_PASS=MISCONFIG_SECRET_LINE",
+                                            "Highlighted": "MISCONFIG_HIGHLIGHTED_SECRET",
+                                        }
+                                    ]
+                                }
+                            },
                         }
                     ],
                     "Secrets": [
@@ -322,6 +333,8 @@ def test_trivy_parsing_and_allowed_paths_enforcement(
     assert "AKIAIOSFODNN7EXAMPLE" not in persisted
     assert "SECRET_CONTENT_LINE" not in persisted
     assert "SECRET_HIGHLIGHTED_VALUE" not in persisted
+    assert "MISCONFIG_SECRET_LINE" not in persisted
+    assert "MISCONFIG_HIGHLIGHTED_SECRET" not in persisted
     assert "[REDACTED]" in persisted
 
 
@@ -386,6 +399,11 @@ def test_docker_backend_fails_closed_for_unmounted_trivy_fs_and_nuclei(tmp_path:
     assert not trivy_resp.ok
     assert trivy_resp.error is not None
     assert trivy_resp.error.code == ErrorCode.RISK_DENIED
+
+    trivy_img_resp = svc.run_tool("trivy", {"target": "alpine:3.20", "scan_type": "image"})
+    assert not trivy_img_resp.ok
+    assert trivy_img_resp.error is not None
+    assert trivy_img_resp.error.code == ErrorCode.RISK_DENIED
 
     tpl = tmp_path / "t.yaml"
     tpl.write_text("id: t\n", encoding="utf-8")

@@ -94,6 +94,8 @@ def build_docker_run_args(
         config.memory_limit,
         "--pids-limit",
         str(config.pids_limit),
+        "--env",
+        "HOME=/tmp",
     ]
     if config.read_only_rootfs:
         args.append("--read-only")

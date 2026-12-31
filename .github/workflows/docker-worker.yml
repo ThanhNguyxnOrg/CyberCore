@@ -45,14 +45,37 @@ jobs:
       - name: Smoke test hardened worker image
         if: github.event_name == 'pull_request'
         run: |
+          set -euo pipefail
           IMAGE=ghcr.io/thanhnguyxnorg/cybercore-worker:0.1.0
-          FLAGS="--rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m --cap-drop ALL --security-opt no-new-privileges:true"
-          test "$(docker run $FLAGS "$IMAGE" id -u)" = "65532"
+          FLAGS="--rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m --cap-drop ALL --security-opt no-new-privileges:true -e HOME=/tmp -e XDG_CONFIG_HOME=/tmp/.config -e XDG_CACHE_HOME=/tmp/.cache -e XDG_DATA_HOME=/tmp/.local/share"
+
+          echo "=== Check UID ==="
+          UID_OUT="$(docker run $FLAGS "$IMAGE" id -u)"
+          echo "uid=$UID_OUT"
+          test "$UID_OUT" = "65532"
+
+          echo "=== Check nmap ==="
           docker run $FLAGS "$IMAGE" nmap --version
-          docker run $FLAGS "$IMAGE" httpx -version 2>&1 | grep -iE "projectdiscovery|current version"
-          docker run $FLAGS "$IMAGE" subfinder -version 2>&1 | grep -iE "projectdiscovery|current version"
-          docker run $FLAGS "$IMAGE" nuclei -version 2>&1 | grep -iE "projectdiscovery|nuclei engine version|current version"
+
+          echo "=== Check httpx ==="
+          HTTPX_OUT="$(docker run $FLAGS "$IMAGE" httpx -version 2>&1)"
+          echo "$HTTPX_OUT"
+          echo "$HTTPX_OUT" | grep -iE "projectdiscovery|current version"
+
+          echo "=== Check subfinder ==="
+          SUBFINDER_OUT="$(docker run $FLAGS "$IMAGE" subfinder -version 2>&1)"
+          echo "$SUBFINDER_OUT"
+          echo "$SUBFINDER_OUT" | grep -iE "projectdiscovery|current version"
+
+          echo "=== Check nuclei ==="
+          NUCLEI_OUT="$(docker run $FLAGS "$IMAGE" nuclei -version 2>&1)"
+          echo "$NUCLEI_OUT"
+          echo "$NUCLEI_OUT" | grep -iE "projectdiscovery|nuclei engine version|current version"
+
+          echo "=== Check trivy ==="
           docker run $FLAGS "$IMAGE" trivy --version
+
+          echo "=== Real Nuclei loopback scan ==="
           mkdir -p /tmp/tpl
           cat <<'EOF' > /tmp/tpl/smoke.yaml
           id: cybercore-smoke-test
